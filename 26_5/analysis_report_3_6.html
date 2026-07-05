@@ -1,0 +1,323 @@
+<html><head><meta charset='utf-8'><style>
+
+    body{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+         margin:24px;color:#1a1a1a;background:#fafafa}
+    h1{font-size:22px} h2{font-size:18px;margin-top:32px;border-bottom:2px solid #ddd;padding-bottom:6px}
+    h3{font-size:15px;margin:18px 0 4px;color:#333}
+    table{border-collapse:collapse;width:100%;margin:12px 0;background:#fff;font-size:13px}
+    th,td{border:1px solid #e0e0e0;padding:6px 10px;text-align:right}
+    th{background:#f0f0f0;text-align:center;position:sticky;top:0}
+    td.l,th.l{text-align:left}
+    tr:nth-child(even){background:#fafafa}
+    .bad{background:#ffe5e5;color:#b30000;font-weight:600}
+    .good{background:#e5ffe9;color:#0a7a2a;font-weight:600}
+    .warn{background:#fff6e0}
+    .muted{color:#999}
+    .pill{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px}
+    .ok{background:#e5ffe9;color:#0a7a2a}.fail{background:#ffe5e5;color:#b30000}
+    
+</style></head><body>
+<h1>vLLM hook / monitor 分析报告</h1>
+<h2>0. 实验配置总表</h2>
+<p class='muted'>工况来源: /home/guanghui/LLM_test/26_5/experiments.txt</p>
+<h3>0.1 各实验工况 (experiments.txt)</h3>
+<table><tr><th class='l'>id</th><th class='l'>hook</th><th>in</th><th>out</th><th>rps</th><th>n</th><th>concur</th><th class='l'>server_extra (覆盖项)</th></tr>
+<tr><td class='l'>A1</td><td class='l'>none</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>A2</td><td class='l'>copy_only</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B1</td><td class='l'>none</td><td>512</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B2</td><td class='l'>copy_only</td><td>512</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B3</td><td class='l'>none</td><td>128</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B4</td><td class='l'>copy_only</td><td>128</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B5</td><td class='l'>none</td><td>256</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B6</td><td class='l'>copy_only</td><td>256</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B7</td><td class='l'>none</td><td>1024</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B8</td><td class='l'>copy_only</td><td>1024</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B9</td><td class='l'>none</td><td>2048</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B10</td><td class='l'>copy_only</td><td>2048</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B11</td><td class='l'>none</td><td>512</td><td>128</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B12</td><td class='l'>copy_only</td><td>512</td><td>128</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B13</td><td class='l'>none</td><td>512</td><td>256</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B14</td><td class='l'>copy_only</td><td>512</td><td>256</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B15</td><td class='l'>none</td><td>512</td><td>1024</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B16</td><td class='l'>copy_only</td><td>512</td><td>1024</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B17</td><td class='l'>none</td><td>512</td><td>2048</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>B18</td><td class='l'>copy_only</td><td>512</td><td>2048</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>C1</td><td class='l'>none</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'>--enforce-eager</td></tr>
+<tr><td class='l'>C2</td><td class='l'>copy_only</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'>--enforce-eager</td></tr>
+<tr><td class='l'>C3</td><td class='l'>none</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'>--cpu-offload-gb 4</td></tr>
+<tr><td class='l'>C4</td><td class='l'>copy_only</td><td>512</td><td>512</td><td>8</td><td>400</td><td>100</td><td class='l'>--cpu-offload-gb 4</td></tr>
+<tr><td class='l'>D1</td><td class='l'>none</td><td>2048</td><td>2048</td><td>16</td><td>400</td><td>200</td><td class='l'>--max-num-seqs 256 --swap-space 8</td></tr>
+<tr><td class='l'>D2</td><td class='l'>copy_only</td><td>2048</td><td>2048</td><td>16</td><td>400</td><td>200</td><td class='l'>--max-num-seqs 256 --swap-space 8</td></tr>
+<tr><td class='l'>E1</td><td class='l'>monitor</td><td>512</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E2</td><td class='l'>monitor</td><td>128</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E3</td><td class='l'>monitor</td><td>256</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E4</td><td class='l'>monitor</td><td>1024</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E5</td><td class='l'>monitor</td><td>2048</td><td>512</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E6</td><td class='l'>monitor</td><td>512</td><td>128</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E7</td><td class='l'>monitor</td><td>512</td><td>256</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E8</td><td class='l'>monitor</td><td>512</td><td>1024</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+<tr><td class='l'>E9</td><td class='l'>monitor</td><td>512</td><td>2048</td><td>8</td><td>400</td><td>50</td><td class='l'><span class='muted'>—</span></td></tr>
+</table>
+<h3>0.2 全局服务器参数 (实际 vs 预期)</h3>
+<p class='muted'>实际值取自代表性实验 <b>A1</b> 的 server_args.txt；预期值来自 lib_bench.sh 的 std_args。红=不一致(可能脚本被改过或该实验有覆盖)。</p>
+<table><tr><th class='l'>参数</th><th class='l'>预期</th><th class='l'>实际</th><th>一致?</th></tr>
+<tr><td class='l'>--model</td><td class='l'>Qwen/Qwen2.5-7B-Instruct-AWQ</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--quantization</td><td class='l'>awq</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--dtype</td><td class='l'>float16</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--gpu-memory-utilization</td><td class='l'>0.70</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--max-num-seqs</td><td class='l'>128</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--max-num-batched-tokens</td><td class='l'>4096</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+<tr><td class='l'>--enable-chunked-prefill</td><td class='l'>(flag)</td><td class='l'>(flag)</td><td class=''>✓</td></tr>
+<tr><td class='l'>--port</td><td class='l'>8000</td><td class='l'>(flag)</td><td class='bad'>✗</td></tr>
+</table>
+<h3>0.3 ⚠ 实验间 server_args 不一致</h3>
+<p class='muted'>以下实验的 server_args 与代表性实验 A1 不同(多为 C/D 组的预期覆盖；若非预期需排查)。</p>
+<table><tr><th class='l'>实验</th><th class='l'>参数</th><th class='l'>A1 值</th><th class='l'>该实验值</th></tr>
+<tr><td class='l'>C1</td><td class='l'>--enforce-eager</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+<tr><td class='l'>C2</td><td class='l'>--enforce-eager</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+<tr><td class='l'>C3</td><td class='l'>--cpu-offload-gb</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+<tr><td class='l'>C4</td><td class='l'>--cpu-offload-gb</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+<tr><td class='l'>D1</td><td class='l'>--swap-space</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+<tr><td class='l'>D2</td><td class='l'>--swap-space</td><td class='l muted'>(缺)</td><td class='l warn'>(flag)</td></tr>
+</table>
+<h3>0.4 各 hook 模式环境变量</h3>
+<p><b>none</b>: <span class='muted'>无环境变量(baseline)</span></p>
+<p><b>copy_only</b>:</p>
+<table><tr><th class='l'>KEY</th><th class='l'>VALUE</th></tr>
+<tr><td class='l'>LD_PRELOAD</td><td class='l'>/home/guanghui/LLM_test/24_5/libhook_sm_89.so</td></tr>
+<tr><td class='l'>HOOK_ENABLE_COPY</td><td class='l'>1</td></tr>
+<tr><td class='l'>HOOK_ENCRYPT_COPY</td><td class='l'>1</td></tr>
+<tr><td class='l'>HOOK_ENABLE_CUBIN</td><td class='l'>0</td></tr>
+<tr><td class='l'>HOOK_LOG_LEVEL</td><td class='l'>warn</td></tr>
+<tr><td class='l'>HOOK_LOG_FILE</td><td class='l'>/home/guanghui/LLM_test/26_5/results/A2_copy_only_in512o512rps8/hook.log</td></tr>
+<tr><td class='l'>HOOK_STATS_DIR</td><td class='l'>/home/guanghui/LLM_test/26_5/results/A2_copy_only_in512o512rps8</td></tr>
+<tr><td class='l'>HOOK_TARGET_SM</td><td class='l'>89</td></tr>
+</table>
+<p><b>monitor</b>:</p>
+<table><tr><th class='l'>KEY</th><th class='l'>VALUE</th></tr>
+<tr><td class='l'>CUDA_INJECTION64_PATH</td><td class='l'>/home/guanghui/CUDA_Kernel_Encryption/monitor/monitor.so</td></tr>
+<tr><td class='l'>LOG_LEVEL</td><td class='l'>1</td></tr>
+<tr><td class='l'>LOG_DIR</td><td class='l'>/home/guanghui/LLM_test/26_5/results/E1_monitor_in512o512rps8/monitor_logs</td></tr>
+<tr><td class='l'>LOG_FLUSH_EACH</td><td class='l'>1</td></tr>
+<tr><td class='l'>MANGLED_NAMES</td><td class='l'>1</td></tr>
+</table>
+<h2>1. COPY hook overhead (none vs copy_only) — 按指标分组</h2>
+<p class='muted'>每个指标一张表，行从 A 排到 D，方便横向比较同一指标在各工况下的 overhead。红=有 overhead(延迟变大或吞吐降低), 绿=反而更好, 无色=|Δ%|&lt;5% 近似透明</p>
+<h3>首 token 延迟 (均值) <span class='muted'>(越小越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>681.87</td><td>799.25</td><td class='bad'>+17.21%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>463.62</td><td>515.90</td><td class='bad'>+11.28%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>240.37</td><td>248.51</td><td class=''>+3.39%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>299.68</td><td>309.29</td><td class=''>+3.21%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>1114.53</td><td>1279.43</td><td class='bad'>+14.80%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>11975.31</td><td>12388.32</td><td class=''>+3.45%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>455.36</td><td>511.07</td><td class='bad'>+12.23%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>457.94</td><td>502.93</td><td class='bad'>+9.82%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>470.26</td><td>507.04</td><td class='bad'>+7.82%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>2562.53</td><td>2756.24</td><td class='bad'>+7.56%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>579.92</td><td>741.57</td><td class='bad'>+27.87%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>1793.93</td><td>1982.58</td><td class='bad'>+10.52%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>698788.16</td><td>710210.23</td><td class=''>+1.63%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>463.62</td><td>474.65</td><td class=''>+2.38%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>240.37</td><td>243.45</td><td class=''>+1.28%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>299.68</td><td>297.42</td><td class=''>-0.75%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>1114.53</td><td>1104.13</td><td class=''>-0.93%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>11975.31</td><td>14678.91</td><td class='bad'>+22.58%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>455.36</td><td>467.26</td><td class=''>+2.61%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>457.94</td><td>471.08</td><td class=''>+2.87%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>470.26</td><td>474.47</td><td class=''>+0.90%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>2562.53</td><td>3288.16</td><td class='bad'>+28.32%</td></tr>
+</table>
+<h3>首 token 延迟 (P99) <span class='muted'>(越小越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>1574.65</td><td>1739.98</td><td class='bad'>+10.50%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>678.18</td><td>751.84</td><td class='bad'>+10.86%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>281.09</td><td>286.63</td><td class=''>+1.97%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>403.79</td><td>389.64</td><td class=''>-3.50%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>1873.63</td><td>2281.29</td><td class='bad'>+21.76%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>48371.78</td><td>49768.83</td><td class=''>+2.89%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>679.47</td><td>751.02</td><td class='bad'>+10.53%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>678.72</td><td>758.37</td><td class='bad'>+11.73%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>679.26</td><td>758.48</td><td class='bad'>+11.66%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>29873.69</td><td>33904.21</td><td class='bad'>+13.49%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>1015.95</td><td>1269.29</td><td class='bad'>+24.94%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>2340.25</td><td>2729.30</td><td class='bad'>+16.62%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>1040176.52</td><td>1056525.56</td><td class=''>+1.57%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>678.18</td><td>680.66</td><td class=''>+0.37%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>281.09</td><td>282.38</td><td class=''>+0.46%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>403.79</td><td>377.89</td><td class='good'>-6.42%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>1873.63</td><td>1863.33</td><td class=''>-0.55%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>48371.78</td><td>48149.87</td><td class=''>-0.46%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>679.47</td><td>751.07</td><td class='bad'>+10.54%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>678.72</td><td>680.92</td><td class=''>+0.32%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>679.26</td><td>750.23</td><td class='bad'>+10.45%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>29873.69</td><td>43604.29</td><td class='bad'>+45.96%</td></tr>
+</table>
+<h3>每 token 延迟 (均值) <span class='muted'>(越小越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>91.98</td><td>93.78</td><td class=''>+1.96%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>76.76</td><td>78.29</td><td class=''>+2.00%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>70.10</td><td>71.80</td><td class=''>+2.43%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>72.36</td><td>73.98</td><td class=''>+2.23%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>84.53</td><td>85.79</td><td class=''>+1.50%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>101.04</td><td>102.32</td><td class=''>+1.27%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>93.10</td><td>94.38</td><td class=''>+1.37%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>81.83</td><td>83.36</td><td class=''>+1.88%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>75.22</td><td>76.84</td><td class=''>+2.16%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>80.00</td><td>81.61</td><td class=''>+2.01%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>52.43</td><td>53.72</td><td class=''>+2.45%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>301.61</td><td>312.28</td><td class=''>+3.54%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>102.95</td><td>104.54</td><td class=''>+1.54%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>76.76</td><td>77.57</td><td class=''>+1.05%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>70.10</td><td>70.90</td><td class=''>+1.15%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>72.36</td><td>73.12</td><td class=''>+1.06%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>84.53</td><td>85.39</td><td class=''>+1.02%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>101.04</td><td>101.07</td><td class=''>+0.03%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>93.10</td><td>93.68</td><td class=''>+0.62%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>81.83</td><td>82.51</td><td class=''>+0.83%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>75.22</td><td>76.13</td><td class=''>+1.21%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>80.00</td><td>81.60</td><td class=''>+1.99%</td></tr>
+</table>
+<h3>每 token 延迟 (P99) <span class='muted'>(越小越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>101.22</td><td>104.49</td><td class=''>+3.24%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>77.57</td><td>79.21</td><td class=''>+2.11%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>70.28</td><td>72.02</td><td class=''>+2.47%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>72.75</td><td>74.40</td><td class=''>+2.27%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>86.74</td><td>88.02</td><td class=''>+1.48%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>169.44</td><td>172.52</td><td class=''>+1.81%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>96.19</td><td>97.94</td><td class=''>+1.82%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>83.38</td><td>85.11</td><td class=''>+2.07%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>75.63</td><td>77.32</td><td class=''>+2.23%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>100.70</td><td>103.15</td><td class=''>+2.44%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>56.57</td><td>57.98</td><td class=''>+2.49%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>304.49</td><td>314.91</td><td class=''>+3.42%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>162.34</td><td>164.98</td><td class=''>+1.62%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>77.57</td><td>78.38</td><td class=''>+1.04%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>70.28</td><td>71.14</td><td class=''>+1.21%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>72.75</td><td>73.53</td><td class=''>+1.07%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>86.74</td><td>87.55</td><td class=''>+0.93%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>169.44</td><td>170.10</td><td class=''>+0.39%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>96.19</td><td>96.81</td><td class=''>+0.65%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>83.38</td><td>84.11</td><td class=''>+0.87%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>75.63</td><td>76.56</td><td class=''>+1.22%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>100.70</td><td>105.18</td><td class=''>+4.45%</td></tr>
+</table>
+<h3>Output 吞吐 (tok/s) <span class='muted'>(越大越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>958.80</td><td>936.80</td><td class=''>-2.29%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>634.45</td><td>621.87</td><td class=''>-1.98%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>694.50</td><td>678.65</td><td class=''>-2.28%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>673.29</td><td>658.92</td><td class=''>-2.13%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>570.62</td><td>560.69</td><td class=''>-1.74%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>378.26</td><td>367.84</td><td class=''>-2.76%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>494.63</td><td>487.18</td><td class=''>-1.51%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>582.24</td><td>571.40</td><td class=''>-1.86%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>655.70</td><td>641.92</td><td class=''>-2.10%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>575.96</td><td>564.63</td><td class=''>-1.97%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>1747.85</td><td>1701.26</td><td class=''>-2.67%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>323.62</td><td>312.75</td><td class=''>-3.36%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>340.86</td><td>335.69</td><td class=''>-1.52%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>634.45</td><td>627.89</td><td class=''>-1.03%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>694.50</td><td>686.82</td><td class=''>-1.11%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>673.29</td><td>666.35</td><td class=''>-1.03%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>570.62</td><td>565.17</td><td class=''>-0.96%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>378.26</td><td>366.43</td><td class=''>-3.13%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>494.63</td><td>491.54</td><td class=''>-0.63%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>582.24</td><td>577.39</td><td class=''>-0.83%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>655.70</td><td>647.95</td><td class=''>-1.18%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>575.96</td><td>568.87</td><td class=''>-1.23%</td></tr>
+</table>
+<h3>请求吞吐 (req/s) <span class='muted'>(越大越好)</span></h3>
+<table><tr><th class='l'>pair</th><th class='l'>工况</th><th>baseline</th><th>hooked<br><span class='muted'>copy/monitor</span></th><th>Δ%</th></tr>
+<tr><td class='l'>A</td><td class='l'>工业 baseline (concur=100, in=512/out=512)</td><td>1.87</td><td>1.83</td><td class=''>-2.29%</td></tr>
+<tr><td class='l'>B_center</td><td class='l'>B 中心 (concur=50, in=512/out=512)</td><td>1.24</td><td>1.21</td><td class=''>-1.98%</td></tr>
+<tr><td class='l'>B_in_128</td><td class='l'>Input=128 (out=512)</td><td>1.36</td><td>1.33</td><td class=''>-2.28%</td></tr>
+<tr><td class='l'>B_in_256</td><td class='l'>Input=256 (out=512)</td><td>1.32</td><td>1.29</td><td class=''>-2.13%</td></tr>
+<tr><td class='l'>B_in_1024</td><td class='l'>Input=1024 (out=512)</td><td>1.11</td><td>1.10</td><td class=''>-1.74%</td></tr>
+<tr><td class='l'>B_in_2048</td><td class='l'>Input=2048 (out=512)</td><td>0.74</td><td>0.72</td><td class=''>-2.76%</td></tr>
+<tr><td class='l'>B_out_128</td><td class='l'>Output=128 (in=512)</td><td>3.86</td><td>3.81</td><td class=''>-1.51%</td></tr>
+<tr><td class='l'>B_out_256</td><td class='l'>Output=256 (in=512)</td><td>2.27</td><td>2.23</td><td class=''>-1.86%</td></tr>
+<tr><td class='l'>B_out_1024</td><td class='l'>Output=1024 (in=512)</td><td>0.64</td><td>0.63</td><td class=''>-2.10%</td></tr>
+<tr><td class='l'>B_out_2048</td><td class='l'>Output=2048 (in=512)</td><td>0.28</td><td>0.28</td><td class=''>-1.97%</td></tr>
+<tr><td class='l'>C_eager</td><td class='l'>Eager 模式 (--enforce-eager)</td><td>3.41</td><td>3.32</td><td class=''>-2.67%</td></tr>
+<tr><td class='l'>C_offload</td><td class='l'>CPU offload (--cpu-offload-gb 4)</td><td>0.63</td><td>0.61</td><td class=''>-3.36%</td></tr>
+<tr><td class='l'>D_swap</td><td class='l'>KV swap (in/out=2048, concur=200, max-num-seqs=256)</td><td>0.17</td><td>0.16</td><td class=''>-1.52%</td></tr>
+<tr><td class='l'>E_center</td><td class='l'>monitor vs none, in=512/out=512 (concur=50)</td><td>1.24</td><td>1.23</td><td class=''>-1.03%</td></tr>
+<tr><td class='l'>E_in_128</td><td class='l'>monitor vs none, in=128 (out=512)</td><td>1.36</td><td>1.34</td><td class=''>-1.11%</td></tr>
+<tr><td class='l'>E_in_256</td><td class='l'>monitor vs none, in=256 (out=512)</td><td>1.32</td><td>1.30</td><td class=''>-1.03%</td></tr>
+<tr><td class='l'>E_in_1024</td><td class='l'>monitor vs none, in=1024 (out=512)</td><td>1.11</td><td>1.10</td><td class=''>-0.96%</td></tr>
+<tr><td class='l'>E_in_2048</td><td class='l'>monitor vs none, in=2048 (out=512)</td><td>0.74</td><td>0.72</td><td class=''>-3.13%</td></tr>
+<tr><td class='l'>E_out_128</td><td class='l'>monitor vs none, out=128 (in=512)</td><td>3.86</td><td>3.84</td><td class=''>-0.63%</td></tr>
+<tr><td class='l'>E_out_256</td><td class='l'>monitor vs none, out=256 (in=512)</td><td>2.27</td><td>2.26</td><td class=''>-0.83%</td></tr>
+<tr><td class='l'>E_out_1024</td><td class='l'>monitor vs none, out=1024 (in=512)</td><td>0.64</td><td>0.63</td><td class=''>-1.18%</td></tr>
+<tr><td class='l'>E_out_2048</td><td class='l'>monitor vs none, out=2048 (in=512)</td><td>0.28</td><td>0.28</td><td class=''>-1.23%</td></tr>
+</table>
+<h2>2. NVBit monitor (E 组) API 调用 + 传输字节</h2>
+<table><tr><th class='l'>exp</th><th class='l'>工况</th><th>状态</th><th>API 次数</th><th>launch</th><th>HtoD</th><th>DtoH</th><th class='l'>Top APIs</th></tr>
+<tr><td class='l'>E1</td><td class='l'>in=512/out=512 (中心)</td><td><span class='pill ok'>OK</span></td><td>3813880</td><td>209101</td><td>6.76 GiB</td><td>800.00 KiB</td><td class='l muted'>cuCtxGetDevice=2200048; cuDevicePrimaryCtxGetState=690241; cuLaunchKernel=209101; cuPointerGetAttribute=204076; cuCtxGetCurrent=122464</td></tr>
+<tr><td class='l'>E2</td><td class='l'>in=128/out=512</td><td><span class='pill ok'>OK</span></td><td>2986985</td><td>140532</td><td>6.76 GiB</td><td>800.00 KiB</td><td class='l muted'>cuCtxGetDevice=1755949; cuDevicePrimaryCtxGetState=581871; cuLaunchKernel=140532; cuPointerGetAttribute=100774; cuCtxGetCurrent=58882</td></tr>
+<tr><td class='l'>E3</td><td class='l'>in=256/out=512</td><td><span class='pill ok'>OK</span></td><td>4153825</td><td>231120</td><td>6.76 GiB</td><td>800.00 KiB</td><td class='l muted'>cuCtxGetDevice=2396961; cuDevicePrimaryCtxGetState=751582; cuLaunchKernel=231120; cuPointerGetAttribute=230529; cuCtxGetCurrent=135426</td></tr>
+<tr><td class='l'>E4</td><td class='l'>in=1024/out=512</td><td><span class='pill ok'>OK</span></td><td>3342996</td><td>176546</td><td>6.77 GiB</td><td>800.03 KiB</td><td class='l muted'>cuCtxGetDevice=1915484; cuDevicePrimaryCtxGetState=600874; cuLaunchKernel=176546; cuPointerGetAttribute=164648; cuCtxGetCurrent=106774</td></tr>
+<tr><td class='l'>E5</td><td class='l'>in=2048/out=512</td><td><span class='pill ok'>OK</span></td><td>4388776</td><td>230302</td><td>6.78 GiB</td><td>800.82 KiB</td><td class='l muted'>cuCtxGetDevice=2546607; cuDevicePrimaryCtxGetState=804629; cuLaunchKernel=230302; cuPointerGetAttribute=216501; cuCtxGetCurrent=133982</td></tr>
+<tr><td class='l'>E6</td><td class='l'>in=512/out=128</td><td><span class='pill ok'>OK</span></td><td>2735922</td><td>165983</td><td>5.58 GiB</td><td>200.00 KiB</td><td class='l muted'>cuCtxGetDevice=1530285; cuDevicePrimaryCtxGetState=466876; cuPointerGetAttribute=181818; cuLaunchKernel=165983; cuCtxGetCurrent=110806</td></tr>
+<tr><td class='l'>E7</td><td class='l'>in=512/out=256</td><td><span class='pill ok'>OK</span></td><td>3079864</td><td>179329</td><td>5.98 GiB</td><td>400.00 KiB</td><td class='l muted'>cuCtxGetDevice=1744382; cuDevicePrimaryCtxGetState=538474; cuPointerGetAttribute=187956; cuLaunchKernel=179329; cuCtxGetCurrent=114100</td></tr>
+<tr><td class='l'>E8</td><td class='l'>in=512/out=1024</td><td><span class='pill ok'>OK</span></td><td>5186625</td><td>262331</td><td>8.33 GiB</td><td>1.56 MiB</td><td class='l muted'>cuCtxGetDevice=3056487; cuDevicePrimaryCtxGetState=977141; cuLaunchKernel=262331; cuPointerGetAttribute=228658; cuCtxGetCurrent=134753</td></tr>
+<tr><td class='l'>E9</td><td class='l'>in=512/out=2048</td><td><span class='pill ok'>OK</span></td><td>8509166</td><td>386608</td><td>11.48 GiB</td><td>3.13 MiB</td><td class='l muted'>cuCtxGetDevice=5134737; cuDevicePrimaryCtxGetState=1676214; cuLaunchKernel=386608; cuPointerGetAttribute=280949; cuCtxGetCurrent=160354</td></tr>
+</table>
+<h2>3. copy_only (libhook) DISPATCH + COPY 统计</h2>
+<p class='muted'>每个 copy_only 实验跨进程累加: DISPATCH(符号注册/dlsym/cuGetProcAddress/替换) 与 COPY(HtoD/DtoH 调用数与加密字节)。</p>
+<table><tr><th class='l'>exp</th><th>状态</th><th>进程数</th><th>symbols<br>registered</th><th>dlsym<br>calls</th><th>cuGetProc<br>calls</th><th>symbols<br>replaced</th><th>HtoD 次数</th><th>HtoD 加密量</th><th>DtoH 次数</th><th>DtoH 加密量</th></tr>
+<tr><td class='l'>A2</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>16914</td><td>6.76 GiB</td><td>2360</td><td>800.01 KiB</td></tr>
+<tr><td class='l'>B10</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>36694</td><td>6.78 GiB</td><td>5585</td><td>800.84 KiB</td></tr>
+<tr><td class='l'>B12</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>9569</td><td>5.58 GiB</td><td>1089</td><td>200.00 KiB</td></tr>
+<tr><td class='l'>B14</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>15750</td><td>5.98 GiB</td><td>2113</td><td>400.00 KiB</td></tr>
+<tr><td class='l'>B16</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>52635</td><td>8.33 GiB</td><td>8257</td><td>1.56 MiB</td></tr>
+<tr><td class='l'>B18</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>114361</td><td>11.48 GiB</td><td>18486</td><td>3.13 MiB</td></tr>
+<tr><td class='l'>B2</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>27980</td><td>6.76 GiB</td><td>4161</td><td>800.00 KiB</td></tr>
+<tr><td class='l'>B4</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>28878</td><td>6.76 GiB</td><td>4196</td><td>800.00 KiB</td></tr>
+<tr><td class='l'>B6</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>28712</td><td>6.76 GiB</td><td>4185</td><td>800.00 KiB</td></tr>
+<tr><td class='l'>B8</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>27042</td><td>6.77 GiB</td><td>4131</td><td>800.08 KiB</td></tr>
+<tr><td class='l'>C2</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>895</td><td>1725</td><td>173</td><td>15798</td><td>6.76 GiB</td><td>2216</td><td>800.00 KiB</td></tr>
+<tr><td class='l'>C4</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>14140</td><td>6.76 GiB</td><td>2830</td><td>6.32 GiB</td></tr>
+<tr><td class='l'>D2</td><td><span class='pill ok'>OK</span></td><td>3</td><td>75</td><td>913</td><td>1725</td><td>176</td><td>177995</td><td>11.54 GiB</td><td>28725</td><td>3.13 MiB</td></tr>
+</table>
+<h2>4. 完整汇总 (所有实验)</h2>
+<table><tr><th class='l'>exp_id</th><th class='l'>status</th><th>duration</th><th>completed</th><th>failed</th><th>max_concurrent_requests</th><th>request_throughput</th><th>output_throughput</th><th>mean_ttft_ms</th><th>p99_ttft_ms</th><th>mean_tpot_ms</th><th>p99_tpot_ms</th><th>gpu_peak_mem_mb</th><th>gpu_avg_util_pct</th></tr>
+<tr><td class='l'>A1</td><td class='l'><span class='pill ok'>OK</span></td><td>213.6006</td><td>400</td><td>0</td><td>116</td><td>1.8727</td><td>958.7988</td><td>681.8727</td><td>1574.6524</td><td>91.9822</td><td>101.2183</td><td>13684</td><td>96.7</td></tr>
+<tr><td class='l'>A2</td><td class='l'><span class='pill ok'>OK</span></td><td>218.6156</td><td>400</td><td>0</td><td>117</td><td>1.8297</td><td>936.8041</td><td>799.2482</td><td>1739.975</td><td>93.7825</td><td>104.4937</td><td>13766</td><td>95.2</td></tr>
+<tr><td class='l'>B10</td><td class='l'><span class='pill ok'>OK</span></td><td>556.7687</td><td>400</td><td>0</td><td>54</td><td>0.7184</td><td>367.8368</td><td>12388.3195</td><td>49768.826</td><td>102.3184</td><td>172.5167</td><td>13332</td><td>97.2</td></tr>
+<tr><td class='l'>B11</td><td class='l'><span class='pill ok'>OK</span></td><td>103.5109</td><td>400</td><td>0</td><td>61</td><td>3.8643</td><td>494.6339</td><td>455.3639</td><td>679.4699</td><td>93.101</td><td>96.1902</td><td>12780</td><td>93.4</td></tr>
+<tr><td class='l'>B12</td><td class='l'><span class='pill ok'>OK</span></td><td>105.095</td><td>400</td><td>0</td><td>62</td><td>3.8061</td><td>487.1783</td><td>511.0652</td><td>751.0239</td><td>94.3781</td><td>97.941</td><td>12822</td><td>91.0</td></tr>
+<tr><td class='l'>B13</td><td class='l'><span class='pill ok'>OK</span></td><td>175.8732</td><td>400</td><td>0</td><td>61</td><td>2.2744</td><td>582.2378</td><td>457.9413</td><td>678.7247</td><td>81.8262</td><td>83.3824</td><td>12780</td><td>96.0</td></tr>
+<tr><td class='l'>B14</td><td class='l'><span class='pill ok'>OK</span></td><td>179.2085</td><td>400</td><td>0</td><td>60</td><td>2.232</td><td>571.4016</td><td>502.9341</td><td>758.3712</td><td>83.3604</td><td>85.1055</td><td>12822</td><td>94.1</td></tr>
+<tr><td class='l'>B15</td><td class='l'><span class='pill ok'>OK</span></td><td>624.6778</td><td>400</td><td>0</td><td>61</td><td>0.6403</td><td>655.698</td><td>470.263</td><td>679.259</td><td>75.2184</td><td>75.6306</td><td>12779</td><td>99.0</td></tr>
+<tr><td class='l'>B16</td><td class='l'><span class='pill ok'>OK</span></td><td>638.0888</td><td>400</td><td>0</td><td>62</td><td>0.6269</td><td>641.9169</td><td>507.0405</td><td>758.475</td><td>76.8404</td><td>77.3167</td><td>12822</td><td>97.4</td></tr>
+<tr><td class='l'>B17</td><td class='l'><span class='pill ok'>OK</span></td><td>1422.3313</td><td>400</td><td>0</td><td>69</td><td>0.2812</td><td>575.9558</td><td>2562.5336</td><td>29873.6862</td><td>80.0036</td><td>100.6977</td><td>13228</td><td>99.5</td></tr>
+<tr><td class='l'>B18</td><td class='l'><span class='pill ok'>OK</span></td><td>1450.8656</td><td>400</td><td>0</td><td>66</td><td>0.2757</td><td>564.6285</td><td>2756.2392</td><td>33904.2092</td><td>81.6107</td><td>103.1532</td><td>13116</td><td>98.3</td></tr>
+<tr><td class='l'>B1</td><td class='l'><span class='pill ok'>OK</span></td><td>322.7985</td><td>400</td><td>0</td><td>61</td><td>1.2392</td><td>634.4516</td><td>463.6178</td><td>678.1755</td><td>76.7606</td><td>77.5688</td><td>12780</td><td>97.8</td></tr>
+<tr><td class='l'>B2</td><td class='l'><span class='pill ok'>OK</span></td><td>329.328</td><td>400</td><td>0</td><td>62</td><td>1.2146</td><td>621.8724</td><td>515.9039</td><td>751.8385</td><td>78.2921</td><td>79.2089</td><td>12822</td><td>96.2</td></tr>
+<tr><td class='l'>B3</td><td class='l'><span class='pill ok'>OK</span></td><td>294.8882</td><td>400</td><td>0</td><td>61</td><td>1.3564</td><td>694.5006</td><td>240.3654</td><td>281.089</td><td>70.0951</td><td>70.2846</td><td>12438</td><td>97.9</td></tr>
+<tr><td class='l'>B4</td><td class='l'><span class='pill ok'>OK</span></td><td>301.776</td><td>400</td><td>0</td><td>59</td><td>1.3255</td><td>678.649</td><td>248.5129</td><td>286.6313</td><td>71.7968</td><td>72.0177</td><td>12444</td><td>96.1</td></tr>
+<tr><td class='l'>B5</td><td class='l'><span class='pill ok'>OK</span></td><td>304.1778</td><td>400</td><td>0</td><td>62</td><td>1.315</td><td>673.2904</td><td>299.6765</td><td>403.791</td><td>72.3604</td><td>72.7483</td><td>12438</td><td>97.8</td></tr>
+<tr><td class='l'>B6</td><td class='l'><span class='pill ok'>OK</span></td><td>310.8133</td><td>400</td><td>0</td><td>62</td><td>1.2869</td><td>658.9165</td><td>309.2942</td><td>389.6388</td><td>73.9753</td><td>74.403</td><td>12444</td><td>96.0</td></tr>
+<tr><td class='l'>B7</td><td class='l'><span class='pill ok'>OK</span></td><td>358.9067</td><td>400</td><td>0</td><td>59</td><td>1.1145</td><td>570.6218</td><td>1114.5297</td><td>1873.6317</td><td>84.5254</td><td>86.7369</td><td>13032</td><td>97.8</td></tr>
+<tr><td class='l'>B8</td><td class='l'><span class='pill ok'>OK</span></td><td>365.2618</td><td>400</td><td>0</td><td>59</td><td>1.0951</td><td>560.6937</td><td>1279.4319</td><td>2281.2895</td><td>85.793</td><td>88.0163</td><td>13038</td><td>96.5</td></tr>
+<tr><td class='l'>B9</td><td class='l'><span class='pill ok'>OK</span></td><td>541.4279</td><td>400</td><td>0</td><td>56</td><td>0.7388</td><td>378.259</td><td>11975.312</td><td>48371.7752</td><td>101.0394</td><td>169.4428</td><td>13326</td><td>98.3</td></tr>
+<tr><td class='l'>C1</td><td class='l'><span class='pill ok'>OK</span></td><td>117.1728</td><td>400</td><td>0</td><td>118</td><td>3.4138</td><td>1747.8453</td><td>579.9215</td><td>1015.9542</td><td>52.4314</td><td>56.5724</td><td>12880</td><td>93.7</td></tr>
+<tr><td class='l'>C2</td><td class='l'><span class='pill ok'>OK</span></td><td>120.3814</td><td>400</td><td>0</td><td>116</td><td>3.3228</td><td>1701.2591</td><td>741.5662</td><td>1269.2865</td><td>53.7178</td><td>57.9819</td><td>12696</td><td>90.9</td></tr>
+<tr><td class='l'>C3</td><td class='l'><span class='pill ok'>OK</span></td><td>632.8378</td><td>400</td><td>0</td><td>115</td><td>0.6321</td><td>323.6216</td><td>1793.9275</td><td>2340.2513</td><td>301.6114</td><td>304.4859</td><td>13182</td><td>98.9</td></tr>
+<tr><td class='l'>C4</td><td class='l'><span class='pill ok'>OK</span></td><td>654.8366</td><td>400</td><td>0</td><td>114</td><td>0.6108</td><td>312.7498</td><td>1982.5845</td><td>2729.3038</td><td>312.2839</td><td>314.9073</td><td>13712</td><td>98.1</td></tr>
+<tr><td class='l'>D1</td><td class='l'><span class='pill ok'>OK</span></td><td>2403.3255</td><td>400</td><td>0</td><td>206</td><td>0.1664</td><td>340.861</td><td>698788.1612</td><td>1040176.5245</td><td>102.9479</td><td>162.3431</td><td>13354</td><td>99.6</td></tr>
+<tr><td class='l'>D2</td><td class='l'><span class='pill ok'>OK</span></td><td>2440.3299</td><td>400</td><td>0</td><td>204</td><td>0.1639</td><td>335.6923</td><td>710210.2295</td><td>1056525.5643</td><td>104.538</td><td>164.9804</td><td>13360</td><td>98.7</td></tr>
+<tr><td class='l'>E1</td><td class='l'><span class='pill ok'>OK</span></td><td>326.1722</td><td>400</td><td>0</td><td>61</td><td>1.2263</td><td>627.8892</td><td>474.6478</td><td>680.6589</td><td>77.5665</td><td>78.377</td><td>13950</td><td>97.8</td></tr>
+<tr><td class='l'>E2</td><td class='l'><span class='pill ok'>OK</span></td><td>298.185</td><td>400</td><td>0</td><td>62</td><td>1.3414</td><td>686.822</td><td>243.4519</td><td>282.3798</td><td>70.9037</td><td>71.1369</td><td>13572</td><td>97.6</td></tr>
+<tr><td class='l'>E3</td><td class='l'><span class='pill ok'>OK</span></td><td>307.347</td><td>400</td><td>0</td><td>62</td><td>1.3015</td><td>666.3479</td><td>297.4234</td><td>377.8858</td><td>73.125</td><td>73.5259</td><td>13648</td><td>97.0</td></tr>
+<tr><td class='l'>E4</td><td class='l'><span class='pill ok'>OK</span></td><td>362.371</td><td>400</td><td>0</td><td>60</td><td>1.1038</td><td>565.1666</td><td>1104.1316</td><td>1863.3255</td><td>85.3917</td><td>87.5477</td><td>14352</td><td>97.8</td></tr>
+<tr><td class='l'>E5</td><td class='l'><span class='pill ok'>OK</span></td><td>558.9036</td><td>400</td><td>0</td><td>55</td><td>0.7157</td><td>366.4317</td><td>14678.9135</td><td>48149.8703</td><td>101.0682</td><td>170.103</td><td>14460</td><td>98.0</td></tr>
+<tr><td class='l'>E6</td><td class='l'><span class='pill ok'>OK</span></td><td>104.1627</td><td>400</td><td>0</td><td>62</td><td>3.8401</td><td>491.5387</td><td>467.2616</td><td>751.0714</td><td>93.6801</td><td>96.8117</td><td>13988</td><td>92.6</td></tr>
+<tr><td class='l'>E7</td><td class='l'><span class='pill ok'>OK</span></td><td>177.3503</td><td>400</td><td>0</td><td>61</td><td>2.2554</td><td>577.3882</td><td>471.0836</td><td>680.9209</td><td>82.5087</td><td>84.1074</td><td>13950</td><td>95.5</td></tr>
+<tr><td class='l'>E8</td><td class='l'><span class='pill ok'>OK</span></td><td>632.144</td><td>400</td><td>0</td><td>62</td><td>0.6328</td><td>647.9536</td><td>474.4716</td><td>750.2335</td><td>76.1313</td><td>76.5551</td><td>13988</td><td>98.9</td></tr>
+<tr><td class='l'>E9</td><td class='l'><span class='pill ok'>OK</span></td><td>1440.0392</td><td>400</td><td>0</td><td>66</td><td>0.2778</td><td>568.8734</td><td>3288.1555</td><td>43604.2931</td><td>81.5993</td><td>105.1774</td><td>14422</td><td>99.4</td></tr>
+</table>
+</body></html>

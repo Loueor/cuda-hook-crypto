@@ -1,0 +1,9 @@
+"# 忽略日志和结果文件夹" 
+"results/" 
+"dumps/" 
+"*.log" 
+"*.txt" 
+results/
+dumps/
+*.log
+.txt

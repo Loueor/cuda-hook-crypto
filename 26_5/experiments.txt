@@ -1,0 +1,105 @@
+# vLLM hook / monitor overhead benchmark — experiment list
+# 单 tab 分隔: id  hook  in  out  rps  n  concur  server_extra
+# hook: none | copy_only | passthrough | monitor
+# server_extra: 用 "$" 当 NONE 占位
+# 全局默认(在 lib_bench.sh): --gpu-memory-utilization 0.70  --max-num-batched-tokens 4096  --max-num-seqs 128
+# 注: n=400 全统一, 跨阶段统计可比
+#
+# ─────────────────────────────────────────────────────────
+# Stage A: 工业标准负载 (concur=100)
+# ─────────────────────────────────────────────────────────
+A1	none	512	512	8	400	100	$
+A2	copy_only	512	512	8	400	100	$
+#
+# ─────────────────────────────────────────────────────────
+# Stage B: workload 敏感性 (concur=50 统一) —— 同时作为 E(monitor) 的 none 对照
+#   Input 轴: 固定 out=512, in ∈ {128,256,512,1024,2048}
+#   Output 轴: 固定 in=512, out ∈ {128,256,512,1024,2048}
+#   in=512/out=512 为公共中心点(B1/B2)，不重复
+# ─────────────────────────────────────────────────────────
+# 中心点
+B1	none	512	512	8	400	50	$
+B2	copy_only	512	512	8	400	50	$
+# Input 轴 (固定 out=512, rps=8)
+B3	none	128	512	8	400	50	$
+B4	copy_only	128	512	8	400	50	$
+B5	none	256	512	8	400	50	$
+B6	copy_only	256	512	8	400	50	$
+B7	none	1024	512	8	400	50	$
+B8	copy_only	1024	512	8	400	50	$
+B9	none	2048	512	8	400	50	$
+B10	copy_only	2048	512	8	400	50	$
+# Output 轴 (固定 in=512, rps=8)
+B11	none	512	128	8	400	50	$
+B12	copy_only	512	128	8	400	50	$
+B13	none	512	256	8	400	50	$
+B14	copy_only	512	256	8	400	50	$
+B15	none	512	1024	8	400	50	$
+B16	copy_only	512	1024	8	400	50	$
+B17	none	512	2048	8	400	50	$
+B18	copy_only	512	2048	8	400	50	$
+#
+# ─────────────────────────────────────────────────────────
+# Stage B-fine: 拐点细网格 (concur=50, 与 B 完全同条件)
+#   目的: 把 512→1024→2048 之间的拐点形状看清; 填 640/768/896/1152
+#   Input 轴细化: 固定 out=512, in ∈ {640,768,896,1152}
+#   Output 轴细化: 固定 in=512, out ∈ {640,768,896,1152}
+#   N 保持 400 与 B1-B18 一致, 才能落在同一条曲线上
+# ─────────────────────────────────────────────────────────
+# Input 轴细化 (固定 out=512)
+B19	none	640	512	8	400	50	$
+B20	copy_only	640	512	8	400	50	$
+B21	none	768	512	8	400	50	$
+B22	copy_only	768	512	8	400	50	$
+B23	none	896	512	8	400	50	$
+B24	copy_only	896	512	8	400	50	$
+B25	none	1152	512	8	400	50	$
+B26	copy_only	1152	512	8	400	50	$
+# Output 轴细化 (固定 in=512) —— 注意: TTFT 对 output 几乎不敏感, 这几点请看 TPOT/吞吐
+B27	none	512	640	8	400	50	$
+B28	copy_only	512	640	8	400	50	$
+B29	none	512	768	8	400	50	$
+B30	copy_only	512	768	8	400	50	$
+B31	none	512	896	8	400	50	$
+B32	copy_only	512	896	8	400	50	$
+B33	none	512	1152	8	400	50	$
+B34	copy_only	512	1152	8	400	50	$
+#
+# ─────────────────────────────────────────────────────────
+# Stage C: server 配置变体 (concur=100)
+# ─────────────────────────────────────────────────────────
+C1	none	512	512	8	400	100	--enforce-eager
+C2	copy_only	512	512	8	400	100	--enforce-eager
+C3	none	512	512	8	400	100	--cpu-offload-gb 4
+C4	copy_only	512	512	8	400	100	--cpu-offload-gb 4
+#
+# ─────────────────────────────────────────────────────────
+# Stage D: KV swap (长序列 + 高 max-num-seqs + 高并发, 逼出 swap)
+#   in/out=2048, concur=200, extra 覆盖 max-num-seqs=256 并给 swap-space
+#   警告: 故意制造显存压力, 很可能在 swap 边缘, 也可能直接 OOM
+# ─────────────────────────────────────────────────────────
+D1	none	2048	2048	16	400	200	--max-num-seqs 256 --swap-space 8
+D2	copy_only	2048	2048	16	400	200	--max-num-seqs 256 --swap-space 8
+#
+# ─────────────────────────────────────────────────────────
+# Stage E: NVBit monitor.so —— 对齐 B 负载 (concur=50/rps=8/n=400)
+#   只跑 monitor; baseline 直接复用 B 同负载的 none
+#   工况与 B 完全一致, in/out 取相同点; in=512/out=512 为中心点
+#   对照关系(analyze 据此算 monitor overhead):
+#     E1(in512/out512)↔B1   E4(in1024)↔B7   E7(out256) ↔B13
+#     E2(in128)       ↔B3   E5(in2048)↔B9   E8(out1024)↔B15
+#     E3(in256)       ↔B5   E6(out128)↔B11  E9(out2048)↔B17
+# ─────────────────────────────────────────────────────────
+# 中心点
+E1	monitor	512	512	8	400	50	$
+# Input 轴 (固定 out=512)
+E2	monitor	128	512	8	400	50	$
+E3	monitor	256	512	8	400	50	$
+E4	monitor	1024	512	8	400	50	$
+E5	monitor	2048	512	8	400	50	$
+# Output 轴 (固定 in=512)
+E6	monitor	512	128	8	400	50	$
+E7	monitor	512	256	8	400	50	$
+E8	monitor	512	1024	8	400	50	$
+E9	monitor	512	2048	8	400	50	$
+
