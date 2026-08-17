@@ -1,0 +1,49 @@
+# Compiled objects and libraries
+*.o
+*.a
+*.so
+*.cubin
+*.fatbin
+*.ptx
+
+# Generated embedded device images
+embed_main_cubin.c
+embed_cukex_cubin.c
+embed_decrypt_cubin.c
+
+# Integrity-generation intermediates
+Integrity_verification/checksum_function_generated.bin
+Integrity_verification/cuda_src.h
+Integrity_verification/cuda_src_cpp.cpp
+Integrity_verification/cuda_src_ptx.cu
+Integrity_verification/cuda_src_sass.sass
+
+# Probe executables and transient logs
+uva_probe/uva_probe
+uva_probe/*_cuda13
+hook_*.log
+*.log
+core
+core.*
+
+# Runtime observations can contain addresses, backtraces, or plaintext dumps
+engine-observe/
+provenance/
+stats/
+dumps/
+*.jsonl
+
+# Local build/release output
+build/
+
+# Python cache and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Editor/OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -22,6 +22,7 @@
 #include "hook_common.h"
 #include "hook_dispatch.h"
 #include "hook_copy.h"
+#include "hook_uva.h"
 #include "hook_cubin_meta.h"
 #include "hook_cubin_load.h"
 #include "hook_cubin_launch.h"
@@ -73,6 +74,7 @@ static void sigfatal_handler(int signo)
 
     hook_dispatch_dump();
     hook_dump_summary();
+    hook_uva_dump(stderr);   // UVA/UM/VMM leak SUMMARY on fatal signal
     raise(signo);
 }
 
@@ -105,6 +107,7 @@ static void sigusr1_handler(int signo)
     }
 
     hook_dump_summary_to(f, "SIGUSR1");
+    hook_uva_dump(f);   // UVA SUMMARY 也一并 dump 到 per-pid stats 文件
     fclose(f);
 }
 
@@ -174,6 +177,7 @@ static void hook_lib_init(void)
 
     // 3. 各模块注册 (无条件调用; 内部按 g_hook_cfg.enable_* 决定行为)
     hook_copy_register();
+    hook_uva_register();   // UVA/UM/VMM 观测 (dry-run, 恒开, 无 env 开关)
 
     // Phase 4 + 5 + 6: cubin 全链路.
     //   meta 表先 init (被动 storage), 然后 load 入口注册到 dispatch,
@@ -188,6 +192,7 @@ static void hook_lib_init(void)
 
     // 4. 信号 handler (致命 + SIGUSR1 stats dump)
     install_signal_handlers();
+    hook_uva_page_install_after_signals();
 
     LOG_I("ready (Phase 6 — copy + cubin full pipeline live + SIGUSR1 stats dump)");
 
@@ -207,6 +212,7 @@ static void hook_lib_fini(void)
 
     hook_dispatch_dump();
     hook_dump_summary();
+    hook_uva_dump(stderr);   // UVA/UM/VMM leak SUMMARY (独立于 hook_dump_summary)
     // Phase 5: 释放所有 kernel_meta_t (pending 表持有它们的所有权)
     hook_cubin_meta_destroy();
     hook_common_fini();

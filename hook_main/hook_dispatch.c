@@ -55,7 +55,7 @@ static cuGetProcAddress_v2_func real_cuGetProcAddr_v2 = NULL;
 //
 // ★ 一个 entry 同时持 base 与 ptsz 两套. variant-less API 的 ptsz_* 全 NULL。
 // ─────────────────────────────────────────────────────────────────
-#define MAX_REGISTERED_SYMBOLS 64
+#define MAX_REGISTERED_SYMBOLS 128
 
 typedef struct {
     const char* name;        // base 名, e.g. "cuLaunchKernel"

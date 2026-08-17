@@ -20,6 +20,7 @@
 #define _GNU_SOURCE   /* dladdr / Dl_info: 反查 fatbin 指针属于哪个 .so */
 #endif
 #include "hook_common.h"
+#include "hook_uva.h"
 #include "hook_dispatch.h"
 #include "hook_cubin_parser.h"
 #include "hook_cubin_meta.h"
@@ -1042,6 +1043,7 @@ static CUresult cuModuleLoadData_impl(CUmodule* mod, const void* fatbin,
 CUresult HOOK_cuModuleLoadData(CUmodule* mod, const void* fatbin)
 {
     HOOK_API_HIT(HOOK_API_cuModuleLoadData);
+    hook_uva_param_cache_invalidate_all();
     return cuModuleLoadData_impl(mod, fatbin, 0, 0, NULL, NULL);
 }
 
@@ -1049,6 +1051,7 @@ CUresult HOOK_cuModuleLoadDataEx(CUmodule* mod, const void* fatbin,
                                    unsigned int n, void* opts, void** vals)
 {
     HOOK_API_HIT(HOOK_API_cuModuleLoadDataEx);
+    hook_uva_param_cache_invalidate_all();
     return cuModuleLoadData_impl(mod, fatbin, 1, n, opts, vals);
 }
 
@@ -1060,6 +1063,7 @@ CUresult HOOK_cuModuleLoadDataEx(CUmodule* mod, const void* fatbin,
 CUresult HOOK_cuModuleLoad(CUmodule* mod, const char* path)
 {
     HOOK_API_HIT(HOOK_API_cuModuleLoad);
+    hook_uva_param_cache_invalidate_all();
     if (g_in_hook || !g_hook_cfg.enable_cubin || !real_cuModuleLoad || !path
     || (!hook_noencrypt_enabled()
         && (g_hook_cfg.passthrough || !g_hook_cfg.encrypt_cubin))){
@@ -1108,6 +1112,7 @@ CUresult HOOK_cuLibraryLoadData(CUlibrary* lib, const void* code,
                                  void* libOpts, void** libVals, unsigned int nLib)
 {
     HOOK_API_HIT(HOOK_API_cuLibraryLoadData);
+    hook_uva_param_cache_invalidate_all();
     
     __atomic_fetch_add(&g_hook_stats.cubin_modules_loaded, 1, __ATOMIC_RELAXED);
     if (g_in_hook || !g_hook_cfg.enable_cubin || !real_cuLibraryLoadData
@@ -1263,6 +1268,7 @@ CUresult HOOK_cuLibraryLoadFromFile(CUlibrary* lib, const char* path,
                                      void* libOpts, void** libVals, unsigned int nLib)
 {
     HOOK_API_HIT(HOOK_API_cuLibraryLoadFromFile);
+    hook_uva_param_cache_invalidate_all();
     if (g_in_hook || !g_hook_cfg.enable_cubin
     || !real_cuLibraryLoadFromFile || !path
     || (!hook_noencrypt_enabled()

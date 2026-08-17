@@ -259,6 +259,7 @@ static void load_config(void)
     g_hook_cfg.enable_cubin   = env_bool("HOOK_ENABLE_CUBIN",  true);
     g_hook_cfg.encrypt_copy   = env_bool("HOOK_ENCRYPT_COPY",  true);
     g_hook_cfg.encrypt_cubin  = env_bool("HOOK_ENCRYPT_CUBIN", true);
+    g_hook_cfg.copy_fail_closed = true;  // security invariant, not user-disableable
 
     g_hook_cfg.log_level      = env_log_level();
     g_hook_cfg.log_modules    = env_log_modules();
@@ -388,10 +389,11 @@ void* hook_resolve_cuda_symbol(const char* sym)
 
 #define GCM_CHUNK_BYTES  (1ULL << 30)   // 1 GB
 
-bool hook_cpu_aes_gcm_encrypt(uint8_t* data, uint64_t len,
-                               const uint8_t* key, const uint8_t* nonce,
-                               uint8_t tag_out[16])
+bool hook_cpu_aes_gcm_encrypt_to(const uint8_t* src, uint8_t* dst, uint64_t len,
+                                  const uint8_t* key, const uint8_t* nonce,
+                                  uint8_t tag_out[16])
 {
+    if ((!src || !dst) && len) return false;
     EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
     if (!ctx) return false;
 
@@ -406,8 +408,8 @@ bool hook_cpu_aes_gcm_encrypt(uint8_t* data, uint64_t len,
     while (off < len) {
         uint64_t cs = (len - off > GCM_CHUNK_BYTES) ? GCM_CHUNK_BYTES : (len - off);
         int outl = 0;
-        if (!EVP_EncryptUpdate(ctx, data + off, &outl,
-                                data + off, (int)cs)) {
+        if (!EVP_EncryptUpdate(ctx, dst + off, &outl,
+                               src + off, (int)cs)) {
             EVP_CIPHER_CTX_free(ctx);
             return false;
         }
@@ -420,6 +422,13 @@ bool hook_cpu_aes_gcm_encrypt(uint8_t* data, uint64_t len,
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag_out);
     EVP_CIPHER_CTX_free(ctx);
     return ok;
+}
+
+bool hook_cpu_aes_gcm_encrypt(uint8_t* data, uint64_t len,
+                               const uint8_t* key, const uint8_t* nonce,
+                               uint8_t tag_out[16])
+{
+    return hook_cpu_aes_gcm_encrypt_to(data, data, len, key, nonce, tag_out);
 }
 
 int hook_cpu_aes_gcm_decrypt(uint8_t* data, uint64_t len,
@@ -561,7 +570,7 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         "════════════════════ [HOOK SUMMARY pid=%d  reason=%s  time=%s] ════════════════════\n"
         "  config:\n"
         "    passthrough        = %d\n"
-        "    enable_copy        = %d   encrypt_copy  = %d\n"
+        "    enable_copy        = %d   encrypt_copy  = %d   copy_fail_closed = %d\n"
         "    enable_cubin       = %d   encrypt_cubin = %d\n"
         "    log_level          = %s   log_modules   = 0x%x\n"
         "    log_file           = '%s' (per_thread=%d)\n"
@@ -575,6 +584,7 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         (int)getpid(), reason ? reason : "?", tbuf,
         g_hook_cfg.passthrough,
         g_hook_cfg.enable_copy,  g_hook_cfg.encrypt_copy,
+        g_hook_cfg.copy_fail_closed,
         g_hook_cfg.enable_cubin, g_hook_cfg.encrypt_cubin,
         level_str(g_hook_cfg.log_level), g_hook_cfg.log_modules,
         g_hook_cfg.log_file[0] ? g_hook_cfg.log_file : "(stderr)",
@@ -684,10 +694,95 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         "  [COPY]\n"
         "    HtoD                : %lu calls, %s encrypted\n"
         "    DtoH                : %lu calls, %s encrypted\n"
-        "    passthrough         : %lu (env disabled)\n",
+        "    passthrough         : %lu (env disabled)\n"
+        "    crypto failures     : encrypt=%lu decrypt=%lu auth=%lu\n"
+        "    plaintext fallback  : %lu (fail-closed mode expects 0)\n"
+        "    context fail-stop   : poisoned=%lu fail_fast=%lu quarantined_host=%lu quarantined_device=%lu\n"
+        "    direction unknown   : %lu\n"
+        "    variant/surface APIs: ptds=%lu ptsz=%lu copy2D=%lu copy3D=%lu\n"
+        "    native async       : submitted=%lu completed=%lu failed=%lu inflight_peak=%lu\n"
+        "    pinned staging pool : acquires=%lu reuses=%lu grows=%lu releases=%lu trims=%lu exhausted=%lu peak=%lu bytes/%lu slots\n"
+        "    device staging pool : acquires=%lu reuses=%lu grows=%lu releases=%lu trims=%lu exhausted=%lu peak=%lu bytes/%lu slots\n"
+        "    HtoD timing (ms)    : samples=%lu init=%.3f host_stage=%.3f cpu_encrypt=%.3f pcie_copy=%.3f gpu_decrypt_auth=%.3f\n"
+        "    DtoH timing (ms)    : samples=%lu init=%.3f gpu_stage=%.3f gpu_encrypt_auth=%.3f host_pool=%.3f pcie_copy=%.3f cpu_decrypt_auth=%.3f host_commit=%.3f\n",
         (unsigned long)g_hook_stats.copy_htod_count, buf_htod,
         (unsigned long)g_hook_stats.copy_dtoh_count, buf_dtoh,
-        (unsigned long)g_hook_stats.copy_passthrough_count);
+        (unsigned long)g_hook_stats.copy_passthrough_count,
+        (unsigned long)g_hook_stats.copy_encrypt_failed,
+        (unsigned long)g_hook_stats.copy_decrypt_failed,
+        (unsigned long)g_hook_stats.copy_auth_failed,
+        (unsigned long)g_hook_stats.copy_plaintext_fallback,
+        (unsigned long)g_hook_stats.copy_context_poisoned,
+        (unsigned long)g_hook_stats.copy_context_fail_fast,
+        (unsigned long)g_hook_stats.copy_host_pool_quarantined,
+        (unsigned long)g_hook_stats.copy_device_pool_quarantined,
+        (unsigned long)g_hook_stats.copy_direction_unknown,
+        (unsigned long)g_hook_stats.copy_ptds_observed,
+        (unsigned long)g_hook_stats.copy_ptsz_observed,
+        (unsigned long)g_hook_stats.copy_2d_observed,
+        (unsigned long)g_hook_stats.copy_3d_observed,
+        (unsigned long)g_hook_stats.copy_async_submitted,
+        (unsigned long)g_hook_stats.copy_async_completed,
+        (unsigned long)g_hook_stats.copy_async_failed,
+        (unsigned long)g_hook_stats.copy_async_inflight_peak,
+        (unsigned long)g_hook_stats.copy_pinned_pool_acquires,
+        (unsigned long)g_hook_stats.copy_pinned_pool_reuses,
+        (unsigned long)g_hook_stats.copy_pinned_pool_grows,
+        (unsigned long)g_hook_stats.copy_pinned_pool_releases,
+        (unsigned long)g_hook_stats.copy_pinned_pool_trims,
+        (unsigned long)g_hook_stats.copy_pinned_pool_exhausted,
+        (unsigned long)g_hook_stats.copy_pinned_pool_peak_bytes,
+        (unsigned long)g_hook_stats.copy_pinned_pool_peak_slots,
+        (unsigned long)g_hook_stats.copy_device_pool_acquires,
+        (unsigned long)g_hook_stats.copy_device_pool_reuses,
+        (unsigned long)g_hook_stats.copy_device_pool_grows,
+        (unsigned long)g_hook_stats.copy_device_pool_releases,
+        (unsigned long)g_hook_stats.copy_device_pool_trims,
+        (unsigned long)g_hook_stats.copy_device_pool_exhausted,
+        (unsigned long)g_hook_stats.copy_device_pool_peak_bytes,
+        (unsigned long)g_hook_stats.copy_device_pool_peak_slots,
+        (unsigned long)g_hook_stats.copy_timing_samples,
+        (double)g_hook_stats.copy_timing_init_ns / 1.0e6,
+        (double)g_hook_stats.copy_timing_host_stage_ns / 1.0e6,
+        (double)g_hook_stats.copy_timing_cpu_encrypt_ns / 1.0e6,
+        (double)g_hook_stats.copy_timing_htod_ns / 1.0e6,
+        (double)g_hook_stats.copy_timing_gpu_decrypt_ns / 1.0e6,
+        (unsigned long)g_hook_stats.copy_dtoh_timing_samples,
+        (double)g_hook_stats.copy_dtoh_timing_init_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_gpu_stage_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_gpu_encrypt_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_host_pool_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_pcie_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_cpu_decrypt_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_host_commit_ns / 1.0e6);
+
+    static const char* copy_bucket_names[4] = {
+        "<=4KiB", "<=1MiB", "<=16MiB", ">16MiB"
+    };
+    for (int b = 0; b < 4; ++b) {
+        uint64_t hn = g_hook_stats.copy_htod_bucket_samples[b];
+        if (hn) {
+            fprintf(out,
+                "      HtoD bucket %-7s n=%lu avg_ms: host_stage=%.6f cpu_encrypt=%.6f pcie=%.6f gpu_decrypt_auth=%.6f\n",
+                copy_bucket_names[b], (unsigned long)hn,
+                (double)g_hook_stats.copy_htod_bucket_host_stage_ns[b] / 1.0e6 / hn,
+                (double)g_hook_stats.copy_htod_bucket_cpu_encrypt_ns[b] / 1.0e6 / hn,
+                (double)g_hook_stats.copy_htod_bucket_pcie_ns[b] / 1.0e6 / hn,
+                (double)g_hook_stats.copy_htod_bucket_gpu_decrypt_ns[b] / 1.0e6 / hn);
+        }
+        uint64_t dn = g_hook_stats.copy_dtoh_bucket_samples[b];
+        if (dn) {
+            fprintf(out,
+                "      DtoH bucket %-7s n=%lu avg_ms: gpu_stage=%.6f gpu_encrypt_auth=%.6f host_pool=%.6f pcie=%.6f cpu_decrypt_auth=%.6f host_commit=%.6f\n",
+                copy_bucket_names[b], (unsigned long)dn,
+                (double)g_hook_stats.copy_dtoh_bucket_gpu_stage_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_gpu_encrypt_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_host_pool_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_pcie_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_cpu_decrypt_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_host_commit_ns[b] / 1.0e6 / dn);
+        }
+    }
  
     char buf_cubin[16];
     fmt_bytes(g_hook_stats.cubin_bytes_encrypted, buf_cubin, sizeof(buf_cubin));
@@ -750,8 +845,9 @@ void hook_common_init(void)
 
     LOG_I("hook_common_init: done");
     LOG_I("  passthrough=%d", g_hook_cfg.passthrough);
-    LOG_I("  enable_copy=%d  encrypt_copy=%d",
-          g_hook_cfg.enable_copy,  g_hook_cfg.encrypt_copy);
+    LOG_I("  enable_copy=%d  encrypt_copy=%d  copy_fail_closed=%d",
+          g_hook_cfg.enable_copy, g_hook_cfg.encrypt_copy,
+          g_hook_cfg.copy_fail_closed);
     LOG_I("  enable_cubin=%d encrypt_cubin=%d",
           g_hook_cfg.enable_cubin, g_hook_cfg.encrypt_cubin);
     LOG_I("  log_level=%s log_modules=0x%x",

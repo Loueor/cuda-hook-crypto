@@ -2,9 +2,14 @@
 
 import sys
 
+# Hook keeps opcode_discovery.py beside this script rather than in the
+# checksum project's instr_decode/ package.
 from opcode_discovery import Instruction
 import re
+import os
 
+# 从环境变量 SM 读取, 缺省 120 (Blackwell 消费级)
+SM = int(os.environ.get('SM', '120'))
 
 def isREG(s: str):
     return -1 != s.find('R')
@@ -42,18 +47,18 @@ def isCONST(s: str):
         s = s[1:]
     return s[0] == 'c'
 
-def parse_const(s: str):
-    """解析 'c[0x0][0x160]' 或 '-c[0x0][0x160]' → (negate, bank, offset)"""
-    s = s.strip()
-    neg = s.startswith('-')
-    if neg:
-        s = s[1:]
-    m = re.match(r'c\[([^\]]+)\]\[([^\]]+)\]', s)
+def isCONST_mem(s: str):
+    # 匹配 c[0x0][offset] 形式 (仅 bank 0)
+    return re.match(r'^c\[', s.strip()) is not None
+
+def parse_const_bank0(s: str):
+    # 解析 c[0x0][offset] → offset (只支持 bank 0)
+    m = re.match(r'c\[\s*(0[xX]0+|0)\s*\]\[\s*(0[xX][0-9a-fA-F]+|\d+)\s*\]',
+                 s.strip())
     if m is None:
-        raise Exception(f"Bad constant operand: {s}")
-    bank = int(m.group(1), 0)
+        raise Exception(f"Only c[0x0][...] (bank 0) supported, got {s!r}")
     offset = int(m.group(2), 0)
-    return neg, bank, offset
+    return offset
 
 def two_complement(number, bits):
     max_num = 2 ** (bits - 1)
@@ -111,7 +116,7 @@ def toIADD3(instr, suff_str, args_str):
     return instr
 
 def toSTL(instr, suff_str, args_str):
-    m = re.match(r'\[(R[^\s+\]]+)\s*(\+\s*([^\s]+)\s*)?\],\s+(R[^\s]+)', args_str)
+    m = re.match('\[(R[^\s+\]]+)\s*(\+\s*([^\s]+)\s*)?\],\s+(R[^\s]+)', args_str)
 
     RA = m.group(1)
     IMM = m.group(3)
@@ -133,7 +138,7 @@ def toSTL(instr, suff_str, args_str):
     return instr
 
 def toLDL(instr, suff_str, args_str):
-    m = re.match(r'(R[^\s]+),\s+\[(R[^\s]+)\s*\+\s*([^\s]+)\s*\]', args_str)
+    m = re.match('(R[^\s]+),\s+\[(R[^\s]+)\s*\+\s*([^\s]+)\s*\]', args_str)
 
     RA = m.group(1)
     RB = m.group(2)
@@ -159,12 +164,12 @@ def toLD(instr, suff_str, args_str):
     params = ['CONSTANT', '', 'STRONG', 'MMIO']
     scopes = ['CTA', 'SM', 'GPU', 'SYS']
 
-    pE = r"(\.(E))?"
-    pEV = rf"(\.({'|'.join(evs)}))?"
-    pLTC = rf"(\.({'|'.join(ltcs)}))?"
-    pTYPE = rf"(\.({'|'.join(types)}))?"
-    pPARAM = rf"(\.({'|'.join(params)}))?"
-    pSCOPE = rf"\.({'|'.join(scopes)})"
+    pE = "(\.(E))?"
+    pEV = f"(\.({'|'.join(evs)}))?"
+    pLTC = f"(\.({'|'.join(ltcs)}))?"
+    pTYPE = f"(\.({'|'.join(types)}))?"
+    pPARAM = f"(\.({'|'.join(params)}))?"
+    pSCOPE = f"\.({'|'.join(scopes)})"
 
     m = re.match(f"{pE}{pEV}{pLTC}{pTYPE}{pPARAM}{pSCOPE}", suff_str)
 
@@ -183,11 +188,11 @@ def toLD(instr, suff_str, args_str):
     instr[77:79] = scopes.index(SCOPE or '')
     
     pRA = "(R[^,]+)"
-    pRB = r"(R[^\s+]+)"
-    pIMM = r"([^\s\]]+)"
-    pPB = r"(,\s*([^\s]+))?"
+    pRB = "(R[^\s+]+)"
+    pIMM = "([^\s\]]+)"
+    pPB = "(,\s*([^\s]+))?"
 
-    m = re.match(rf"{pRA},\s*\[\s*{pRB}\s*(\+\s*{pIMM}\s*)?\]\s*{pPB}", args_str)
+    m = re.match(f"{pRA},\s*\[\s*{pRB}\s*(\+\s*{pIMM}\s*)?\]\s*{pPB}", args_str)
 
     RA = m.group(1)
     RB = m.group(2)
@@ -216,13 +221,25 @@ def toMOV(instr, suff_str, args_str):
     special = args_list[1]
 
     instr[16:24] = reg_idx(RA)
+    instr[72:76] = 0xf   # byte-select mask = full
 
     if isIMM(special):
-        instr[0:12] = 0x802 # opcode
+        instr[0:12] = 0x802 # opcode (immediate source)
         instr[32:64] = int(special, 0)
+    elif isCONST_mem(special):                  # ← 新增: 常量内存源 (仅 bank 0)
+        instr[0:12] = 0xa02                      # opcode (const-memory source)
+        offset = parse_const_bank0(special)
+        assert offset % 4 == 0, \
+            f"const offset {hex(offset)} must be 4-byte aligned"
+        instr[40:54] = offset // 4               # offset/4 字段 (bit40 起), 已验证
+        # bank 固定为 0, 不写 [54:59] (默认已是 0)
+    elif isREG(special):
+        instr[0:12] = 0x202 # opcode (register source)
+        instr[32:40] = reg_idx(special)
+        instr[63] = reg_sign(special)
     else:
         raise Exception('Not implemented')
-    
+
     return instr
 
 def toIMAD(instr, suff_str, args_str):
@@ -231,11 +248,11 @@ def toIMAD(instr, suff_str, args_str):
     if len(args_list) != 4:
         raise Exception("Not implemented")
 
-    instr[16:24] = reg_idx(args_list[0]) # RA
-    instr[24:32] = reg_idx(args_list[1]) # RB
+    instr[16:24] = reg_idx(args_list[0]) # RA (Rd)
+    instr[24:32] = reg_idx(args_list[1]) # RB (2nd operand)
 
     instr[81:84] = pred_idx('PT') # PC
-    
+
     if -1 != suff_str.find('HI'):
         instr[0:4] = 7
     elif -1 != suff_str.find('WIDE'):
@@ -243,33 +260,23 @@ def toIMAD(instr, suff_str, args_str):
     else:
         instr[0:4] = 4
 
-    if isREG(args_list[2]):
-        if isIMM(args_list[3]):
-            instr[4:12] = 0x42
-
-            RD = args_list[2]
-
-            instr[32:64] = two_complement(int(args_list[3], 0), 64 - 32) # CONST
-        elif isCONST(args_list[3]):
-            # IMAD Rd, Ra, Rb, c[bank][offset]  (opcode 0x?24 with variant 0x62)
-            instr[4:12] = 0x62
-
-            RD = args_list[2]
-
-            neg, bank, offset = parse_const(args_list[3])
-            assert offset % 4 == 0, f"Constant offset {hex(offset)} 必须 4 字节对齐"
-            instr[40:54] = two_complement(offset >> 2, 54 - 40)  # 14-bit signed word idx
-            instr[54:59] = bank                                   # 5-bit bank
-            instr[63] = neg                                       # constant 取负标志
-        else:
+    # both 3rd and 4th operands are registers (e.g. IMAD.MOV.U32 Rd, RZ, RZ, Rs)
+    if isREG(args_list[2]) and isREG(args_list[3]):
+        instr[4:12] = 0x22                       # register-source selector
+        instr[32:40] = reg_idx(args_list[2])     # FIX: 3rd operand -> [32:40]
+        instr[63]    = reg_sign(args_list[2])
+        RD = args_list[3]                        # FIX: 4th operand -> [64:72]
+    elif isREG(args_list[2]):
+        if not isIMM(args_list[3]):
             raise Exception("Not implemented")
+        instr[4:12] = 0x42
+        RD = args_list[2]
+        instr[32:64] = two_complement(int(args_list[3], 0), 64 - 32)
     elif isIMM(args_list[2]):
         if not isREG(args_list[3]):
             raise Exception("Not implemented")
         instr[4:12] = 0x82
-
-        instr[32:64] = two_complement(int(args_list[2], 0), 64 - 32) # CONST
-
+        instr[32:64] = two_complement(int(args_list[2], 0), 64 - 32)
         RD = args_list[3]
     else:
         raise Exception("Not implemented")
@@ -325,12 +332,12 @@ def toLEA(instr, suff_str, args_str):
     SX32 = -1 != suff_str.find('.SX32')
 
     pRA = '(R[^,]+)'
-    pPB = r'(,\s+(P[0-6]))?'
-    pRB = r'(,\s+(R[^,]+))'
-    pSC = r'(,\s+([^,]+))'
-    pRD = r'(,\s+(R[^,]+))?'
-    pUIMM2 = r'(,\s+([^,\s]+))'
-    pPC = r'(,\s+(P[0-6]))?'
+    pPB = '(,\s+(P[0-6]))?'
+    pRB = '(,\s+(R[^,]+))'
+    pSC = '(,\s+([^,]+))'
+    pRD = '(,\s+(R[^,]+))?'
+    pUIMM2 = '(,\s+([^,\s]+))'
+    pPC = '(,\s+(P[0-6]))?'
 
     m = re.match(f'{pRA}{pPB}{pRB}{pSC}{pRD}{pUIMM2}{pPC}', args_str)
 
@@ -379,12 +386,43 @@ def toLEA(instr, suff_str, args_str):
 
     return instr
 
+def toLDG(instr, suff_str, args_str):
+    # LDG.E 编码, 已用大量真实样本验证。
+    # 高位固定字段 bit[64:96] = 0x0c1e1900 (在所有 LDG.E 样本中恒定,
+    #   包含 .E/宽度/cache/scope 等的固定组合, 直接硬编而非逐位拼)
+    # 仅支持 LDG.E (32位, 无predicate); 其他后缀/类型未覆盖。
+
+    if suff_str != '.E':
+        raise Exception(f"toLDG: only .E supported, got {suff_str!r}")
+
+    pRA = "(R[^,]+)"
+    pRB = "(R[^\s+.]+)"
+    pIMM = "([^\s\]]+)"
+
+    m = re.match(
+        f"{pRA},\s*\[\s*{pRB}(\.64)?\s*(\+\s*{pIMM}\s*)?\]\s*",
+        args_str)
+
+    RA = m.group(1)      # Rd
+    RB = m.group(2)      # 基址寄存器
+    IMM = m.group(4) or '0'
+
+    instr[0:12] = 0x981                                  # opcode
+    instr[16:24] = reg_idx(RA)                           # Rd
+    instr[24:32] = reg_idx(RB)                           # Ra
+    instr[32:40] = 0x24                                  # 固定标志 (已验证)
+    instr[40:64] = two_complement(int(IMM, 0), 64 - 40)  # offset
+
+    instr[64:96] = 0x0c1e1900                            # LDG.E 高位固定字段 (已验证)
+
+    return instr
+
 
 def toISETP(instr, suff_str, args_str):
-    pCMP = r'\.([^.]+)'
-    pSIGN = r'(\.U32)?'
-    pBOOL = r'\.([^.\s]+)'
-    pEX = r'(\.EX)?'
+    pCMP = '\.([^.]+)'
+    pSIGN = '(\.U32)?'
+    pBOOL = '\.([^.\s]+)'
+    pEX = '(\.EX)?'
 
     m = re.match(f'{pCMP}{pSIGN}{pBOOL}{pEX}', suff_str)
     
@@ -399,11 +437,11 @@ def toISETP(instr, suff_str, args_str):
     instr[72] = EX is not None
 
     pPB = '(P[^,]+)'
-    pPC = r',\s+(P[0-6T])'
-    pRA = r',\s+(R[^,]+)'
-    pSB = r',\s+([^,]+)'
-    pPD = r',\s+(!?P[0-6T])'
-    pPE = r'(,\s+(!?P[0-6T]))?'
+    pPC = ',\s+(P[0-6T])'
+    pRA = ',\s+(R[^,]+)'
+    pSB = ',\s+([^,]+)'
+    pPD = ',\s+(!?P[0-6T])'
+    pPE = '(,\s+(!?P[0-6T]))?'
 
     m = re.match(f"{pPB}{pPC}{pRA}{pSB}{pPD}{pPE}", args_str)
 
@@ -461,7 +499,7 @@ def toSEL(instr, suff_str, args_str):
 
 
 def toBRX(instr, suff_str, args_str):
-    pred_offset = re.split(r'\s*,\s*', args_str)
+    pred_offset = re.split('\s*,\s*', args_str)
 
     suff_str = suff_str or ''
     if suff_str != '':
@@ -503,34 +541,115 @@ def toNOP(instr, suff_str, args_str):
     instr[0:12] = 0x918
     return instr
 
-def toRET(instr, suff_str, args_str):
+def toEXIT(instr, suff_str, args_str):
+    # EXIT ;
+    # 编码 (从真实 cubin 提取):
+    #   low64  = 0x000000000000794d
+    #   opcode [0:12] = 0x94d
+    #   PB     [87:90] = PT (与 BRA/RET 一致,分支类指令的谓词位)
+    # 无操作数;后缀通常为空 (裸 EXIT)。
+    if suff_str is not None and suff_str != '':
+        raise Exception(f"EXIT: suffix not supported, got {suff_str!r}")
 
-    if suff_str != '.ABS.NODEC':
-        raise Exception('Not implemented')
-
-    if args_str != 'R20 0x0':
-        raise Exception('Not implemented')
-
-    instr[0:12] = 0x950 # opcode
-    instr[85] = 1 # ABS
-    instr[86] = 1 # NODEC
+    instr[0:12] = 0x94d           # opcode
     instr[87:90] = pred_idx('PT') # PB
-    instr[90] = pred_sign('PT') # !PB
-    instr[24:32] = reg_idx('R20') # RA
-    return instr
 
-def toBRA(instr, suff_str, args_str):
+    return instr
+def toRET(instr, suff_str, args_str):
+    # Supports:
+    #   RET.ABS.NODEC R20 0x0        (original behaviour, kept for compatibility)
+    #   RET.ABS.NODEC R20 <offset>   (absolute, arbitrary offset)
+    #   RET.REL.NODEC R20 <offset>   (relative, arbitrary offset)
+    #
+    # Encoding (offset field verified against real cubins for .REL;
+    #           .ABS assumed to share the same field -- only bit[85] differs):
+    #   opcode   [0:12]  = 0x950
+    #   ABS bit  [85]    = 1 for .ABS, 0 for .REL
+    #   NODEC    [86]    = 1
+    #   RA       [24:32] = return-address base register (e.g. R20)
+    #   offset   [34:82] = signed, /4, two's complement   (same field as BRA)
+    #
+    # The offset written in .sass is the RAW field value in bytes, i.e.
+    # exactly (field * 4) as decoded straight from the instruction word.
+    # Encoding is simply:  field = D / 4.  Position-independent (does NOT
+    # depend on where the instruction lands in the binary).
+    #
+    # Note: this raw value differs from what nvdisasm PRINTS. nvdisasm shows
+    # D_shown = D + instr_address + 0x10. To recover the raw value, extract
+    # the single instruction alone (address 0), or read field*4 from bytes.
+
+    is_abs = '.ABS' in suff_str
+    is_rel = '.REL' in suff_str
+    is_nodec = '.NODEC' in suff_str
+
+    if not is_nodec or (is_abs == is_rel):
+        raise Exception(f"RET: expected exactly one of .ABS/.REL plus .NODEC, "
+                        f"got suffix {suff_str!r}")
+
+    m = re.match(r'\s*(R\d+|RZ)\s+(-?0[xX][0-9a-fA-F]+|-?\d+)\s*$', args_str)
+    if m is None:
+        raise Exception(f"RET: cannot parse args {args_str!r} "
+                        f"(expected 'R20 <raw_offset>')")
+    RA = m.group(1)
+    D = int(m.group(2), 0)          # raw field value in bytes (= field*4)
+
+    instr[0:12] = 0x950             # opcode
+    instr[85] = 1 if is_abs else 0  # ABS=1 / REL=0
+    instr[86] = 1                   # NODEC
+    instr[87:90] = pred_idx('PT')   # PB
+    instr[90] = pred_sign('PT')     # !PB
+    instr[24:32] = reg_idx(RA)      # return-address base register
+
+    # offset field is encoded identically for .ABS and .REL
+    # (only bit[85] distinguishes them, set above)
+    if D % 4 != 0:
+        raise Exception(f"RET raw offset {hex(D)} not 4-byte aligned")
+    instr[34:82] = two_complement(D // 4, 82 - 34)
+
+    return instr
+def toBRA_sm100(instr, suff_str, args_str):
+    """Blackwell (SM >= 100) BRA.
+    偏移字段被拆成两段, 中间有 gap:
+      bit16-23 (8 bit):  offset 的低位, 单位 4 字节
+      bit34-81 (48 bit): offset 的高位, 单位 0x400 字节
+    合起来: 把 (D//4) 当 56 位有符号数取补码,
+      低 8 位 -> bit16-23, 高 48 位 -> bit34-81。
+    bit82 无效(符号位是 bit81)。
+    """
     if suff_str != '':
         raise Exception('Not implemented')
 
+    D = int(args_str, 0)                 # 带符号字节偏移
+    assert D % 4 == 0, f"BRA offset {D} not 4-byte aligned"
+
+    units = D // 4                       # 4 字节为单位
+    TOTAL_BITS = 8 + 48                  # 56 位: 低8(bit16-23) + 高48(bit34-81)
+    u = two_complement(units, TOTAL_BITS)  # 整体取 56 位补码
+
+    low_field  = u & 0xFF                # 低 8 位 -> bit16-23
+    high_field = (u >> 8) & ((1 << 48) - 1)  # 高 48 位 -> bit34-81
+
+    instr[0:12] = 0x947
+    instr[16:24] = low_field
+    instr[34:82] = high_field
+    instr[87:90] = pred_idx('PT')
+
+    return instr
+
+
+def toBRA(instr, suff_str, args_str):
+    if SM >= 100:
+        return toBRA_sm100(instr, suff_str, args_str)
+
+    # ---- 原 Ada/Ampere 路径 ----
+    if suff_str != '':
+        raise Exception('Not implemented')
     required_offset = int(args_str, 0)
     assert required_offset % 4 == 0
     sass_offset = required_offset // 4
-
     instr[0:12] = 0x947
     instr[34:82] = two_complement(sass_offset, 82 - 34)
     instr[87:90] = pred_idx('PT')
-
     return instr
 
 def toST(instr, suff_str, args_str):
@@ -539,11 +658,11 @@ def toST(instr, suff_str, args_str):
     params = ['CONSTANT', '', 'STRONG', 'MMIO']
     scopes = ['CTA', 'SM', 'GPU', 'SYS']
 
-    pE = r"(\.(E))?"
-    pEV = rf"(\.({'|'.join(evs)}))?"
-    pTYPE = rf"(\.({'|'.join(types)}))?"
-    pPARAM = rf"(\.({'|'.join(params)}))?"
-    pSCOPE = rf"\.({'|'.join(scopes)})"
+    pE = "(\.(E))?"
+    pEV = f"(\.({'|'.join(evs)}))?"
+    pTYPE = f"(\.({'|'.join(types)}))?"
+    pPARAM = f"(\.({'|'.join(params)}))?"
+    pSCOPE = f"\.({'|'.join(scopes)})"
 
     m = re.match(f"{pE}{pEV}{pTYPE}{pPARAM}{pSCOPE}", suff_str)
 
@@ -559,11 +678,11 @@ def toST(instr, suff_str, args_str):
     instr[79:81] = params.index(PARAM or '')
     instr[77:79] = scopes.index(SCOPE or '')
 
-    pRA = r"(R[^\s+\]]+)"
-    pRB = r"(R[^\s]+)"
-    pIMM = r"([^\s\]]+)"
+    pRA = "(R[^\s+\]]+)"
+    pRB = "(R[^\s]+)"
+    pIMM = "([^\s\]]+)"
 
-    m = re.match(rf"\[\s*{pRA}\s*(\+\s*{pIMM}\s*)?\],\s*{pRB}", args_str)
+    m = re.match(f"\[\s*{pRA}\s*(\+\s*{pIMM}\s*)?\],\s*{pRB}", args_str)
 
     RA = m.group(1)
     IMM = m.group(3) or '0'
@@ -578,12 +697,12 @@ def toST(instr, suff_str, args_str):
     return instr
 
 def sass_encode(line):
-    ctrl = r"B([\.5][\.4][\.3][\.2][\.1][\.0])\|R([\.0-6])\|W([\.0-6])\|Y([\.1])\|S([\.1-9a-f])\|"
+    ctrl = "B([\.5][\.4][\.3][\.2][\.1][\.0])\|R([\.0-6])\|W([\.0-6])\|Y([\.1])\|S([\.1-9a-f])\|"
     pred = "@!?P."
-    op = r"([^\.\s\;]+)"
-    suff = r"((\.[^\.\s]+)*)"
+    op = "([^\.\s\;]+)"
+    suff = "((\.[^\.\s]+)*)"
     args = "([^;]*)"
-    m = re.match(rf'^\s*{ctrl}(\s+({pred}))?\s+{op}{suff}(\s+{args})?;.*$', line)
+    m = re.match(f'^\s*{ctrl}(\s+({pred}))?\s+{op}{suff}(\s+{args})?;.*$', line)
     
     if m is None:
         raise Exception(f"Can't parse string: {line}")
@@ -647,6 +766,8 @@ def sass_encode(line):
         instr = toISETP(instr, suff_str, args_str)
     elif op_str == 'LD':
         instr = toLD(instr, suff_str, args_str)
+    elif op_str == 'LDG':
+        instr = toLDG(instr, suff_str, args_str)
     elif op_str == 'SEL':
         instr = toSEL(instr, suff_str, args_str)
     elif op_str == 'BRX':
@@ -659,6 +780,8 @@ def sass_encode(line):
         instr = toBRA(instr, suff_str, args_str)
     elif op_str == 'ST':
         instr = toST(instr, suff_str, args_str)
+    elif op_str == 'EXIT':
+        instr = toEXIT(instr, suff_str, args_str)
     else:
         raise Exception(f"Unknown instruction {op_str}")
     

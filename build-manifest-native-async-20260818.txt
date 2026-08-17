@@ -1,0 +1,33 @@
+Build date: 2026-08-18
+Source: /home/guanghui/cuda13-migration/hook-observe-dev-20260804/source
+CUDA_HOME: /usr/local/cuda-13.0
+GPU_ARCH: sm_89
+Build target: noreg-release
+Test CUKEX configuration: CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1
+Production CUKEX target: auto
+
+Artifact:
+  libhook_sm_89_cuda13_noreg_native_async_20260818.so
+  size: 2540624 bytes
+  sha256: 89684be60312565db8b50345e810d0c9fdcf48f548085bbdf5efa47fe2f7f8f8
+
+Registration verification:
+  __cudaRegisterFunction: absent
+  __cudaRegisterFatBinary: absent
+  __cudaGetKernel: absent
+
+Native-like async regression:
+  64 MiB stream synchronize: pass
+  64 MiB event synchronize: pass
+  64 MiB context synchronize: pass
+  64 MiB stream query: pass
+  HtoD tag mismatch: Async submit=0, synchronize=999, ciphertext retained
+  DtoH tag mismatch: Async submit=0, event synchronize=999, app dst unchanged
+  4 threads / 4 streams / 160 operations: pass, inflight peak=8
+  Runtime legacy and per-thread default stream: pass
+  vLLM 0.26 / Llama-2-7B / 8 prompts: pass
+  vLLM pending: submitted=764 completed=764 failed=0 inflight_peak=7
+
+Stable artifact not overwritten:
+  /home/guanghui/LLM_test/cuda-hook-crypto-main/libhook_sm_89.so
+  sha256: 17f4719e2b5a31b20e8ddd70791608160334bf8dbbabd630e85d8ce34d3b765b

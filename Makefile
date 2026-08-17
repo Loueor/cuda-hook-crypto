@@ -18,7 +18,8 @@
 #  根目录产物 cubin: cuda_src_ptx_patched.cubin / cukex_kernel.cubin
 # =============================================================================
 
-NVCC     := nvcc
+CUDA_HOME ?= /usr/local/cuda
+NVCC     := $(CUDA_HOME)/bin/nvcc
 CC       := gcc
 CXX      := g++
 
@@ -39,11 +40,17 @@ SAGE2_ROOT := ..
 HOOK_MAIN_DIR  := hook_main
 HOOK_COPY_DIR  := hook_copy
 HOOK_CUBIN_DIR := hook_cubin
+HOOK_UVA_DIR   := hook_uva
 AES_DIR        := aes/aes_gcm_128
 CUKEX_DIR      := cukex
 IV_DIR         := Integrity_verification
 
 HOOK_LIB := libhook_$(GPU_ARCH).so
+NOREG_HOOK_LIB := libhook_$(GPU_ARCH)_cuda13_noreg.so
+NOREG_BUILD_DIR ?= build/$(GPU_ARCH)/cuda13-noreg
+NOREG_RELEASE_LIB := $(NOREG_BUILD_DIR)/$(NOREG_HOOK_LIB)
+DRIVER_HOST_SRC := $(HOOK_MAIN_DIR)/hook_kernels_driver_host.cpp
+DRIVER_HOST_OBJ := $(HOOK_MAIN_DIR)/hook_kernels_driver_host.o
 
 # ─────────────────────────────────────────────────────────────────
 # C 源 (带子目录前缀). obj 与源同目录 (foo.c -> foo.o).
@@ -60,7 +67,10 @@ HOOK_C_SRCS := \
     $(HOOK_CUBIN_DIR)/hook_cubin_meta.c \
     $(HOOK_CUBIN_DIR)/hook_cubin_load.c \
     $(HOOK_CUBIN_DIR)/hook_cubin_patch.c \
-    $(HOOK_CUBIN_DIR)/hook_cubin_launch.c
+    $(HOOK_CUBIN_DIR)/hook_cubin_launch.c \
+    $(HOOK_UVA_DIR)/hook_uva.c \
+    $(HOOK_UVA_DIR)/hook_uva_observe.c \
+    $(HOOK_UVA_DIR)/hook_uva_page.c
 
 HOOK_C_OBJS := $(HOOK_C_SRCS:.c=.o)
 
@@ -86,18 +96,20 @@ CUKEX_CXX_SRCS := \
 CUKEX_CXX_OBJS := $(CUKEX_CXX_SRCS:.cpp=.o)
 
 # xxd 生成的 cubin 字节数组 (根目录, gcc 编)
-EMBED_C_SRCS := embed_main_cubin.c embed_cukex_cubin.c
+EMBED_C_SRCS := embed_main_cubin.c embed_cukex_cubin.c embed_decrypt_cubin.c
 EMBED_C_OBJS := $(EMBED_C_SRCS:.c=.o)
 
 # 根目录的两个 cubin (真机产物)
 MAIN_CUBIN  := cuda_src_ptx_patched.cubin
 CUKEX_CUBIN := cukex_kernel.cubin
+DECRYPT_CUBIN := decrypt_kernels.cubin
 
 # ─────────────────────────────────────────────────────────────────
 # ★ Integrity_verification cubin 生成链变量
 # ─────────────────────────────────────────────────────────────────
 FUNCNAME := .text._Z12checksum_ptx5State
 IV_ARCH  := $(GPU_ARCH)
+IV_SM    := $(patsubst sm_%,%,$(IV_ARCH))
 
 # ─────────────────────────────────────────────────────────────────
 # ★ CUKEX cubin 生成 (device 源 cukex/device/, nvcc -cubin 单文件编)
@@ -115,12 +127,13 @@ CUKEX_NVCCFLAGS := -arch=$(GPU_ARCH) --expt-relaxed-constexpr \
 # ─────────────────────────────────────────────────────────────────
 # 编译选项 (include 要覆盖所有子目录的头)
 # ─────────────────────────────────────────────────────────────────
-INCLUDES := -I. -I$(SAGE2_ROOT) -I/usr/local/cuda/include \
+INCLUDES := -I. -I$(SAGE2_ROOT) -I$(CUDA_HOME)/include \
             -I$(HOOK_MAIN_DIR) -I$(HOOK_COPY_DIR) -I$(HOOK_CUBIN_DIR) \
+            -I$(HOOK_UVA_DIR) \
             -I$(AES_DIR)
 
 CUKEX_INCLUDES := -I$(CUKEX_DIR) -I$(CUKEX_DIR)/host -I$(CUKEX_DIR)/include \
-                  -I$(IV_DIR) -I$(HOOK_MAIN_DIR) -I/usr/local/cuda/include
+                  -I$(IV_DIR) -I$(HOOK_MAIN_DIR) -I$(CUDA_HOME)/include
 
 CFLAGS := -O3 -flto -Wall -Wextra -fPIC -std=gnu11 \
           $(INCLUDES) $(PRIME_DEFS) -DUSE_GMP
@@ -134,7 +147,11 @@ EMBED_CFLAGS := -O0 -fPIC -std=gnu11
 NVCC_FLAGS := -arch=$(GPU_ARCH) -Xcompiler '-fPIC' \
               $(INCLUDES) $(PRIME_DEFS) -DUSE_GMP
 
-HOOK_LDFLAGS := -Wl,--version-script=$(HOOK_MAIN_DIR)/hook.ld -Wl,--gc-sections
+HOOK_LDFLAGS := -Wl,--version-script=$(HOOK_MAIN_DIR)/hook.ld -Wl,--gc-sections \
+                -rdynamic
+# -rdynamic: 让 backtrace_symbols_fd() 能拿到符号名 (hook_uva 的 backtrace 支持要).
+# 与 hook.ld version script 不冲突: version script 依然把非白名单符号 hide 掉,
+# -rdynamic 只是让 dynamic symbol table 更全 (对外部 .so 而言).
 
 # ─────────────────────────────────────────────────────────────────
 # Test 程序
@@ -143,11 +160,61 @@ TEST_SRC := test_aes_gcm.cpp
 TEST_BIN := test_aes_gcm
 
 # =============================================================================
-.PHONY: all clean test run-test run-test-big info embed cubin clean-cubin \
-        cukex-cubin deps check-deps
+.PHONY: all noreg noreg-verify noreg-release clean clean-release test \
+        run-test run-test-big info embed cubin clean-cubin cukex-cubin deps \
+        check-deps
 
 # 构建前先自检系统依赖 (缺就明确报错; 装依赖用 `make deps`).
 all: check-deps $(HOOK_LIB)
+
+# CUDA13 control build: device helpers exist only in the embedded cubin.  The
+# .so links a normal C++ Driver host implementation and therefore contains no
+# nvcc fatbin constructor / __cudaRegisterFunction / __cudaGetKernel stubs.
+noreg: check-deps $(NOREG_HOOK_LIB)
+
+# Recommended CUDA 13 development output.  Keep the historical root output for
+# compatibility, but publish the verified artifact and reproducibility metadata
+# under build/<sm>/cuda13-noreg/ so it is not confused with the stable library.
+noreg-verify: noreg
+	@bad="$$(nm -D $(NOREG_HOOK_LIB) | \
+	        grep -E '__cudaRegister(Function|FatBinary)|__cudaGetKernel' || true)"; \
+	if [ -n "$$bad" ]; then \
+	    echo "✗ CUDA Runtime registration symbols found:"; \
+	    echo "$$bad"; \
+	    exit 1; \
+	fi
+	@echo "✓ no nvcc Runtime registration symbols: $(NOREG_HOOK_LIB)"
+
+noreg-release: noreg-verify
+	@mkdir -p $(NOREG_BUILD_DIR)
+	cp -p $(NOREG_HOOK_LIB) $(NOREG_RELEASE_LIB)
+	@sha256sum $(NOREG_RELEASE_LIB) > $(NOREG_BUILD_DIR)/SHA256SUMS
+	@{ \
+	    echo "mode=cuda13-noreg"; \
+	    echo "cuda_home=$(CUDA_HOME)"; \
+	    echo "gpu_arch=$(GPU_ARCH)"; \
+	    echo "prime_bits=$(PRIME)"; \
+	    echo "source_output=$(NOREG_HOOK_LIB)"; \
+	    echo "release_output=$(NOREG_RELEASE_LIB)"; \
+	    echo "nvcc=$$($(NVCC) --version | tail -1)"; \
+	} > $(NOREG_BUILD_DIR)/BUILD-INFO.txt
+	@echo "✓ Published verified CUDA 13 noreg artifact: $(NOREG_RELEASE_LIB)"
+	@cat $(NOREG_BUILD_DIR)/SHA256SUMS
+
+$(DRIVER_HOST_OBJ): $(DRIVER_HOST_SRC)
+	$(CXX) -O2 -fPIC -std=c++17 $(INCLUDES) -c $< -o $@
+
+$(NOREG_HOOK_LIB): $(HOOK_C_OBJS) $(DRIVER_HOST_OBJ) \
+                    $(CUKEX_CXX_OBJS) $(EMBED_C_OBJS) $(HOOK_MAIN_DIR)/hook.ld
+	$(CXX) -shared -fPIC -O3 \
+	       $(HOOK_C_OBJS) $(DRIVER_HOST_OBJ) \
+	       $(CUKEX_CXX_OBJS) $(EMBED_C_OBJS) \
+	       $(HOOK_LDFLAGS) \
+	       -L$(CUDA_HOME)/lib64 -lcudart \
+	       -L$(CUDA_HOME)/lib64/stubs -lcuda \
+	       -ldl -lrt -lssl -lcrypto -lgmp -lgomp -lpthread -lzstd \
+	       -o $@
+	@echo "✓ Built no-registration control: $@"
 
 # ─────────────────────────────────────────────────────────────────
 # ★ 系统依赖 (干净主机首次构建前跑一次: `make deps`)
@@ -220,8 +287,8 @@ $(HOOK_LIB): $(HOOK_C_OBJS) hook_kernels.o aes_gcm.o hook_dlink.o \
 	       hook_kernels.o aes_gcm.o hook_dlink.o \
 	       $(CUKEX_CXX_OBJS) $(EMBED_C_OBJS) \
 	       $(HOOK_LDFLAGS) \
-	       -L/usr/local/cuda/lib64 -lcudart \
-	       -L/usr/local/cuda/lib64/stubs -lcuda \
+	       -L$(CUDA_HOME)/lib64 -lcudart \
+	       -L$(CUDA_HOME)/lib64/stubs -lcuda \
 	       -ldl -lrt -lssl -lcrypto -lgmp -lgomp -lpthread -lzstd \
 	       -o $(HOOK_LIB)
 	@echo ""
@@ -236,13 +303,16 @@ $(HOOK_LIB): $(HOOK_C_OBJS) hook_kernels.o aes_gcm.o hook_dlink.o \
 # ─────────────────────────────────────────────────────────────────
 HOOK_HDRS := $(wildcard $(HOOK_MAIN_DIR)/*.h) \
              $(wildcard $(HOOK_COPY_DIR)/*.h) \
-             $(wildcard $(HOOK_CUBIN_DIR)/*.h)
+             $(wildcard $(HOOK_CUBIN_DIR)/*.h) \
+             $(wildcard $(HOOK_UVA_DIR)/*.h)
 
 $(HOOK_MAIN_DIR)/%.o: $(HOOK_MAIN_DIR)/%.c $(HOOK_HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(HOOK_COPY_DIR)/%.o: $(HOOK_COPY_DIR)/%.c $(HOOK_HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(HOOK_CUBIN_DIR)/%.o: $(HOOK_CUBIN_DIR)/%.c $(HOOK_HDRS)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(HOOK_UVA_DIR)/%.o: $(HOOK_UVA_DIR)/%.c $(HOOK_HDRS)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # ─────────────────────────────────────────────────────────────────
@@ -252,15 +322,19 @@ $(CUKEX_DIR)/host/%.o: $(CUKEX_DIR)/host/%.cpp
 	$(CXX) $(CUKEX_CXXFLAGS) -c $< -o $@
 
 # integrity.cpp / cuda_src_cpp.cpp include "cuda_src.h", 该头由 cubin 链的
-# instr_gen_addshift.py 生成 (随 $(MAIN_CUBIN) 一起产出). 用 order-only 依赖 (|
-# 之后) 保证编这俩 .o 之前 cuda_src.h 已存在, 又不会因 cubin 更新就强制重编.
-$(IV_DIR)/integrity.o: $(IV_DIR)/integrity.cpp | $(MAIN_CUBIN)
+# instr_gen_addshift.py 生成 (grouped target, 见下). order-only 依赖 cuda_src.h
+# 保证编这俩 .o 之前该头已存在, 且头更新不会强制重编两个 .o.
+# cuda_src_cpp.cpp 本身也是 instr_gen_addshift.py 的副产物, grouped target 规则
+# 会在并行 make 首次需要它时把 python 那步一次性跑出 4 个文件.
+$(IV_DIR)/integrity.o: $(IV_DIR)/integrity.cpp | $(IV_DIR)/cuda_src.h
 	$(CXX) $(CUKEX_CXXFLAGS) -c $< -o $@
 
-$(IV_DIR)/cuda_src_cpp.o: $(IV_DIR)/cuda_src_cpp.cpp | $(MAIN_CUBIN)
+$(IV_DIR)/cuda_src_cpp.o: $(IV_DIR)/cuda_src_cpp.cpp | $(IV_DIR)/cuda_src.h
 	$(CXX) $(CUKEX_CXXFLAGS) -c $< -o $@
 
-$(HOOK_MAIN_DIR)/hook_cukex_primitive.o: $(HOOK_MAIN_DIR)/hook_cukex_primitive.cpp
+# hook_cukex_primitive.cpp -> #include "integrity.h" -> #include "cuda_src.h"
+# 同样需要 order-only 依赖生成头, 否则并行 make 下 g++ 早于 grouped rule 触发.
+$(HOOK_MAIN_DIR)/hook_cukex_primitive.o: $(HOOK_MAIN_DIR)/hook_cukex_primitive.cpp | $(IV_DIR)/cuda_src.h
 	$(CXX) $(CUKEX_CXXFLAGS) -c $< -o $@
 
 # ─────────────────────────────────────────────────────────────────
@@ -274,10 +348,17 @@ embed_cukex_cubin.c: $(CUKEX_CUBIN)
 	xxd -i $< | sed 's/cukex_kernel_cubin/g_cukex_cubin/g' > $@
 	@echo "✓ generated $@ from $< (renamed to g_cukex_cubin)"
 
+embed_decrypt_cubin.c: $(DECRYPT_CUBIN)
+	xxd -i $< | sed 's/decrypt_kernels_cubin/g_decrypt_cubin/g' > $@
+	@echo "✓ generated $@ from $< (renamed to g_decrypt_cubin)"
+
 embed_main_cubin.o: embed_main_cubin.c
 	$(CC) $(EMBED_CFLAGS) -c $< -o $@
 
 embed_cukex_cubin.o: embed_cukex_cubin.c
+	$(CC) $(EMBED_CFLAGS) -c $< -o $@
+
+embed_decrypt_cubin.o: embed_decrypt_cubin.c
 	$(CC) $(EMBED_CFLAGS) -c $< -o $@
 
 embed: $(EMBED_C_SRCS)
@@ -285,13 +366,26 @@ embed: $(EMBED_C_SRCS)
 # ─────────────────────────────────────────────────────────────────
 # ★★ Integrity cubin 生成链 (IV_DIR 源 -> 根目录 MAIN_CUBIN)
 # ─────────────────────────────────────────────────────────────────
-$(MAIN_CUBIN): $(IV_DIR)/instr_gen_addshift.py $(IV_DIR)/dumper.cu \
+
+# instr_gen_addshift.py 一次执行同时产出 4 个文件. 用 grouped target (&:, GNU
+# make 4.3+) 把这四份声明为「同一次 recipe 的产物」, 并行 make 里任一被需要都会
+# 触发 python 一次跑完, 不会重复执行, 也不会因缺显式规则而报 "No rule to make
+# target". 之前的 bug: cuda_src_cpp.cpp 只出现在 MAIN_CUBIN 的 recipe 里 (作为
+# python 的副产物), 但 cuda_src_cpp.o 把它当真依赖 + order-only MAIN_CUBIN;
+# 并行下 g++ 早于 cubin 链需要 .cpp -> make 找不到规则退出.
+$(IV_DIR)/cuda_src_ptx.cu \
+$(IV_DIR)/cuda_src.h \
+$(IV_DIR)/cuda_src_cpp.cpp \
+$(IV_DIR)/cuda_src_sass.sass &: $(IV_DIR)/instr_gen_addshift.py
+	@echo "── [instr_gen] 运行 $< (grouped: 一次产 4 个文件) ──"
+	cd $(IV_DIR) && python3 instr_gen_addshift.py
+
+$(MAIN_CUBIN): $(IV_DIR)/cuda_src_ptx.cu $(IV_DIR)/dumper.cu \
                $(IV_DIR)/sass_compiler.py $(IV_DIR)/patch_cubin.sh
 	@echo "── [cubin] 生成 $(MAIN_CUBIN) (arch=$(IV_ARCH)) ──"
-	cd $(IV_DIR) && python3 instr_gen_addshift.py
 	cd $(IV_DIR) && $(NVCC) cuda_src_ptx.cu dumper.cu -cubin -dlink \
 	        -arch=$(IV_ARCH) -maxrregcount 32 -o cuda_src_ptx.cubin
-	cd $(IV_DIR) && python3 sass_compiler.py cuda_src_sass.sass \
+	cd $(IV_DIR) && SM=$(IV_SM) python3 sass_compiler.py cuda_src_sass.sass \
 	        checksum_function_generated.bin
 	cd $(IV_DIR) && bash patch_cubin.sh cuda_src_ptx.cubin \
 	        checksum_function_generated.bin $(FUNCNAME) cuda_src_ptx_patched.cubin
@@ -333,6 +427,15 @@ hook_dlink.o: hook_kernels.o aes_gcm.o
 	$(NVCC) -arch=$(GPU_ARCH) -Xcompiler '-fPIC' \
 	        -dlink hook_kernels.o aes_gcm.o -o $@
 
+# Standalone device image used by the Driver-only cubin decrypt hot path.
+# The same device objects remain linked into the .so for the existing copy
+# path; this cubin gives the launch hook stable CUfunction handles without
+# re-entering libcudart while an application Runtime launch is in progress.
+$(DECRYPT_CUBIN): hook_kernels.o aes_gcm.o
+	$(NVCC) -arch=$(GPU_ARCH) -cubin -dlink --keep-device-functions \
+	        hook_kernels.o aes_gcm.o -o $@
+	@echo "✓ [driver-decrypt] $(DECRYPT_CUBIN) ready"
+
 # =============================================================================
 # AES-GCM 测试程序
 # =============================================================================
@@ -342,7 +445,7 @@ $(TEST_BIN): $(TEST_SRC) $(HOOK_LIB)
 	$(CXX) -O2 -std=c++17 $(INCLUDES) \
 	       $(TEST_SRC) \
 	       -L. -lhook_$(GPU_ARCH) \
-	       -L/usr/local/cuda/lib64 -lcudart \
+	       -L$(CUDA_HOME)/lib64 -lcudart \
 	       -lcrypto \
 	       -Wl,-rpath,'$$ORIGIN' \
 	       -o $(TEST_BIN)
@@ -357,13 +460,22 @@ run-test-big: $(TEST_BIN)
 clean:
 	rm -f $(HOOK_C_OBJS) $(CUKEX_CXX_OBJS) $(IV_DIR)/cuda_src_cpp.o
 	rm -f hook_kernels.o aes_gcm.o hook_dlink.o
-	rm -f embed_main_cubin.o embed_cukex_cubin.o
+	rm -f $(DRIVER_HOST_OBJ) $(NOREG_HOOK_LIB)
+	rm -f embed_main_cubin.o embed_cukex_cubin.o embed_decrypt_cubin.o
 	rm -f $(HOOK_LIB) $(TEST_BIN)
-	rm -f embed_main_cubin.c embed_cukex_cubin.c
-	rm -f $(MAIN_CUBIN) $(CUKEX_CUBIN)
+	rm -f embed_main_cubin.c embed_cukex_cubin.c embed_decrypt_cubin.c
+	rm -f $(MAIN_CUBIN) $(CUKEX_CUBIN) $(DECRYPT_CUBIN)
 	rm -f $(IV_DIR)/cuda_src_ptx.cu $(IV_DIR)/cuda_src.h \
 	      $(IV_DIR)/cuda_src_sass.sass $(IV_DIR)/cuda_src_cpp.cpp \
 	      $(IV_DIR)/cuda_src_ptx.cubin \
 	      $(IV_DIR)/checksum_function_generated.bin \
 	      $(IV_DIR)/cuda_src_ptx_patched.cubin
 	@echo "✓ cleaned (including cubin chain + cukex cubin)"
+
+# Release outputs are deliberately preserved by `make clean`.  Removing them
+# requires this explicit target, which is scoped to the configured build dir.
+clean-release:
+	rm -f $(NOREG_RELEASE_LIB) \
+	      $(NOREG_BUILD_DIR)/SHA256SUMS \
+	      $(NOREG_BUILD_DIR)/BUILD-INFO.txt
+	@echo "✓ cleaned release metadata in $(NOREG_BUILD_DIR)"

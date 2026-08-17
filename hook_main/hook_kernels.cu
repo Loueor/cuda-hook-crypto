@@ -62,6 +62,139 @@ static uint32_t  g_h_rk[AES128_RK_WORDS];
 static int       g_initialized          = 0;
 static CUcontext g_init_ctx             = nullptr;
 
+// Embedded standalone cubin for the Driver-only decrypt hot path.
+extern "C" unsigned char g_decrypt_cubin[];
+extern "C" unsigned int  g_decrypt_cubin_len;
+extern "C" __thread int  g_in_hook;
+
+static CUmodule   g_drv_dec_module          = nullptr;
+static CUfunction g_drv_deinstrument        = nullptr;
+static CUfunction g_drv_ctr                 = nullptr;
+static CUfunction g_drv_ghash_phase1        = nullptr;
+static CUfunction g_drv_ghash_combine       = nullptr;
+static CUfunction g_drv_finalize_verify     = nullptr;
+static CUfunction g_drv_singlewarp_verify   = nullptr;
+
+static void drv_guard_enter(int* previous)
+{
+    *previous = g_in_hook;
+    g_in_hook = 1;
+}
+
+static void drv_guard_leave(int previous)
+{
+    g_in_hook = previous;
+}
+
+static CUresult drv_launch(CUfunction f,
+                           unsigned int gx, unsigned int gy, unsigned int gz,
+                           unsigned int bx, unsigned int by, unsigned int bz,
+                           unsigned int shmem, CUstream stream, void** params)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuLaunchKernel(f, gx, gy, gz, bx, by, bz,
+                                 shmem, stream, params, nullptr);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_mem_alloc(void** out, size_t bytes)
+{
+    CUdeviceptr p = 0;
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuMemAlloc(&p, bytes);
+    drv_guard_leave(previous);
+    *out = (void*)(uintptr_t)p;
+    return rc;
+}
+
+static CUresult drv_mem_alloc_async(void** out, size_t bytes, CUstream stream)
+{
+    CUdeviceptr p = 0;
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuMemAllocAsync(&p, bytes, stream);
+    drv_guard_leave(previous);
+    *out = (void*)(uintptr_t)p;
+    return rc;
+}
+
+static CUresult drv_memcpy_htod_async(void* dst, const void* src, size_t bytes,
+                                      CUstream stream)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuMemcpyHtoDAsync((CUdeviceptr)(uintptr_t)dst, src, bytes, stream);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_memcpy_dtoh_async(void* dst, const void* src, size_t bytes,
+                                      CUstream stream)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuMemcpyDtoHAsync(dst, (CUdeviceptr)(uintptr_t)src, bytes, stream);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_event_create(CUevent* event)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuEventCreate(event, CU_EVENT_DISABLE_TIMING);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_stream_wait_event(CUstream stream, CUevent event)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuStreamWaitEvent(stream, event, 0);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_event_record(CUevent event, CUstream stream)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuEventRecord(event, stream);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+static CUresult drv_mem_free_async(void* ptr, CUstream stream)
+{
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuMemFreeAsync((CUdeviceptr)(uintptr_t)ptr, stream);
+    drv_guard_leave(previous);
+    return rc;
+}
+
+// Opt-in diagnostics for the cubin decrypt path. Keep these independent of
+// the normal log level so a stalled CUDA call can be identified precisely.
+static int g_cubin_decrypt_trace = -1;
+static int cubin_decrypt_trace_enabled(void)
+{
+    if (g_cubin_decrypt_trace < 0) {
+        const char* v = getenv("HOOK_CUBIN_DECRYPT_TRACE");
+        g_cubin_decrypt_trace = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return g_cubin_decrypt_trace;
+}
+#define KDEC_TRACE(fmt, ...) do {                                      \
+    if (cubin_decrypt_trace_enabled()) {                               \
+        fprintf(stderr, "[DEC-TRACE/KERNELS] " fmt "\n", ##__VA_ARGS__); \
+        fflush(stderr);                                                \
+    }                                                                  \
+} while (0)
+
 // ── ★ 专用解密流 (异步解密排序的基石) ──
 //   所有 GPU 解密都排在这一条流上, 而不是 app 的 launch 流。好处:
 //     1) 单流 in-order → 段/ nonce-tag slot 复用天然被前序解密序化, 不会 lap ring。
@@ -99,7 +232,7 @@ typedef struct {
     //   CTR (最后一个读 nonce 的 kernel) 之后再 cuEventRecord(slot_evt[idx])。
     //   正常 64 深度下绕一圈回来早已完成, wait 立即放行 (空过, 不阻塞)。
     //   懒创建 (随池一起), per-thread → 无跨线程假依赖; 进程退出由 OS 回收。
-    cudaEvent_t slot_evt[POOL_SLOTS];
+    CUevent     slot_evt[POOL_SLOTS];
     uint32_t  slot_idx;       // 本线程私有轮转计数器
     int       inited;         // 本线程池是否已分配
 } thread_slot_pool_t;
@@ -149,6 +282,12 @@ __global__ void kernel_deinstrument_revert(
      d_data[off + 9] &= (uint8_t)~0x40;   // bit6 清 0: 0x70→0x30, 还原真密文 (与加密端 |= 0x40 互逆)
 }
 
+// The Driver path resolves this entry by name from decrypt_kernels.cubin.
+// Keep a host-side symbol reference so nvlink does not dead-strip the entry
+// after the Runtime launch site was intentionally removed.
+static const void* __attribute__((used)) g_keep_deinstrument_entry =
+    (const void*)kernel_deinstrument_revert;
+
 
 // =============================================================================
 // Kernel 1: 多 block 并行 CTR
@@ -177,6 +316,42 @@ __global__ void kernel_ctr_xor(
     for (uint32_t i = 0; i < blen; ++i)
         d_inout[base + i] ^= ks[i];
 }
+
+// Decrypt-only variant used by the native-like async copy path.  GHASH
+// verification writes d_ok[0] earlier in the same stream.  Authentication
+// failure therefore leaves the destination ciphertext untouched instead of
+// exposing unauthenticated plaintext to kernels subsequently queued on the
+// stream.
+__global__ void kernel_ctr_xor_if_ok(
+    uint8_t*        d_inout,
+    uint64_t        data_len,
+    const uint32_t* d_rk,
+    const uint8_t*  d_nonce,
+    uint32_t        ctr_start,
+    const uint8_t*  d_ok)
+{
+    if (d_ok == nullptr || d_ok[0] != 1u) return;
+
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t num_blocks = (data_len + 15ull) >> 4;
+    if ((uint64_t)gid >= num_blocks) return;
+
+    uint8_t ctr_block[16];
+    d_make_ctr_block(ctr_block, d_nonce, gid + ctr_start);
+
+    uint8_t ks[16];
+    d_aes128_ecb_encrypt(d_rk, ctr_block, ks);
+
+    uint64_t base = (uint64_t)gid << 4;
+    uint64_t remaining = data_len - base;
+    uint32_t blen = remaining < 16ull ? (uint32_t)remaining : 16u;
+    #pragma unroll 1
+    for (uint32_t i = 0; i < blen; ++i)
+        d_inout[base + i] ^= ks[i];
+}
+
+static const void* __attribute__((used)) g_keep_ctr_if_ok_entry =
+    (const void*)kernel_ctr_xor_if_ok;
 
 
 // =============================================================================
@@ -616,6 +791,60 @@ __global__ void gpu_init_keymat(const uint8_t* __restrict__ aes_key_d,
 // =============================================================================
 // hook_cuda_init
 // =============================================================================
+static int init_driver_decrypt_module(void)
+{
+    if (g_drv_dec_module) return 0;
+
+    int previous;
+    drv_guard_enter(&previous);
+    CUresult rc = cuModuleLoadData(&g_drv_dec_module, g_decrypt_cubin);
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_deinstrument, g_drv_dec_module,
+            "_Z26kernel_deinstrument_revertPhPKjjm");
+    }
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_ctr, g_drv_dec_module,
+            "_Z14kernel_ctr_xorPhmPKjPKhj");
+    }
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_ghash_phase1, g_drv_dec_module,
+            "_Z25kernel_ghash_phase1_chunkPKhmS0_Ph");
+    }
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_ghash_combine, g_drv_dec_module,
+            "_Z26kernel_ghash_combine_layerPKhjjS0_Ph");
+    }
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_finalize_verify, g_drv_dec_module,
+            "_Z26kernel_gcm_finalize_verifyPKhS0_S0_mPKjS0_S0_Ph");
+    }
+    if (rc == CUDA_SUCCESS) {
+        rc = cuModuleGetFunction(&g_drv_singlewarp_verify, g_drv_dec_module,
+            "_Z28kernel_gcm_singlewarp_verifyPKhmPKjS0_S0_Ph");
+    }
+    drv_guard_leave(previous);
+
+    if (rc != CUDA_SUCCESS) {
+        const char* err_name = nullptr;
+        cuGetErrorName(rc, &err_name);
+        fprintf(stderr,
+                "[DRV-DEC] decrypt cubin load/resolve failed rc=%d (%s), bytes=%u\n",
+                (int)rc, err_name ? err_name : "unknown", g_decrypt_cubin_len);
+        fflush(stderr);
+        return -1;
+    }
+
+    fprintf(stderr,
+            "[DRV-DEC] ready module=%p singlewarp=%p phase1=%p combine=%p "
+            "finalize=%p ctr=%p revert=%p bytes=%u\n",
+            (void*)g_drv_dec_module, (void*)g_drv_singlewarp_verify,
+            (void*)g_drv_ghash_phase1, (void*)g_drv_ghash_combine,
+            (void*)g_drv_finalize_verify, (void*)g_drv_ctr,
+            (void*)g_drv_deinstrument, g_decrypt_cubin_len);
+    fflush(stderr);
+    return 0;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -689,6 +918,13 @@ void hook_cuda_init(void)
     cudaMemset(aes_key_d, 0, 16);
     cudaFree(aes_key_d);
 
+    // Resolve the decrypt kernels while initialization owns a valid primary
+    // context.  Later cubin launches use only Driver API calls and these
+    // CUfunction handles, avoiding libcudart re-entry from a Driver hook.
+    if (init_driver_decrypt_module() != 0) {
+        goto init_fail;
+    }
+
     // ── slot 池 (nonce/tag/patched) 不再在此分配 ──
     //   已改为 thread-local 懒分配: 每个线程首次解密时, 由 ensure_thread_pool()
     //   cudaMalloc 自己私有的一套, 避免多线程共享全局池导致的撞槽。详见 acquire_slot。
@@ -745,6 +981,7 @@ const uint8_t* hook_get_key(void)   { return g_cukex_host_key; }
 //   返回 NULL 表示创建失败, 调用方回退到 NULL 流。返回 void* 以免 launch.c 依赖
 //   cuda_runtime 类型 (cudaStream_t 与 CUstream ABI 相同, 都是指针)。
 void* hook_get_decrypt_stream(void) { return (void*)g_decrypt_stream; }
+void* hook_get_init_context(void)   { return (void*)g_init_ctx; }
 
 
 // =============================================================================
@@ -756,10 +993,29 @@ void* hook_get_decrypt_stream(void) { return (void*)g_decrypt_stream; }
 //   分配的显存在解密时一定可见。失败=显存不足=致命, 直接 abort (不用野指针续跑)。
 static void ensure_thread_pool(void)
 {
-    if (t_pool.inited) return;
-    if (cudaMalloc(&t_pool.nonce_pool,   POOL_SLOTS * SLOT_BYTES)         != cudaSuccess ||
-        cudaMalloc(&t_pool.tag_pool,     POOL_SLOTS * SLOT_BYTES)         != cudaSuccess ||
-        cudaMalloc(&t_pool.patched_pool, POOL_SLOTS * PATCHED_SLOT_BYTES) != cudaSuccess) {
+    if (t_pool.inited) {
+        KDEC_TRACE("ensure_thread_pool already initialized");
+        return;
+    }
+    CUcontext cur = nullptr;
+    cuCtxGetCurrent(&cur);
+    KDEC_TRACE("ensure_thread_pool enter current_ctx=%p init_ctx=%p", (void*)cur, (void*)g_init_ctx);
+
+    KDEC_TRACE("cudaMalloc nonce begin bytes=%zu", (size_t)(POOL_SLOTS * SLOT_BYTES));
+    CUresult pool_rc = drv_mem_alloc((void**)&t_pool.nonce_pool, POOL_SLOTS * SLOT_BYTES);
+    KDEC_TRACE("cudaMalloc nonce end rc=%d ptr=%p", (int)pool_rc, (void*)t_pool.nonce_pool);
+    if (pool_rc == CUDA_SUCCESS) {
+        KDEC_TRACE("cudaMalloc tag begin bytes=%zu", (size_t)(POOL_SLOTS * SLOT_BYTES));
+        pool_rc = drv_mem_alloc((void**)&t_pool.tag_pool, POOL_SLOTS * SLOT_BYTES);
+        KDEC_TRACE("cudaMalloc tag end rc=%d ptr=%p", (int)pool_rc, (void*)t_pool.tag_pool);
+    }
+    if (pool_rc == CUDA_SUCCESS) {
+        KDEC_TRACE("cudaMalloc patched begin bytes=%zu", (size_t)(POOL_SLOTS * PATCHED_SLOT_BYTES));
+        pool_rc = drv_mem_alloc((void**)&t_pool.patched_pool,
+                                POOL_SLOTS * PATCHED_SLOT_BYTES);
+        KDEC_TRACE("cudaMalloc patched end rc=%d ptr=%p", (int)pool_rc, (void*)t_pool.patched_pool);
+    }
+    if (pool_rc != CUDA_SUCCESS) {
         fprintf(stderr, "[SLOT] thread-local pool cudaMalloc failed (OOM) — aborting\n");
         fflush(stderr);
         abort();
@@ -767,14 +1023,20 @@ static void ensure_thread_pool(void)
     // ★ 每个 slot 一个 disable-timing event (省去 timing 开销)。
     //   创建失败 → 该 slot_evt 置 NULL, acquire 时 NULL 就跳过 wait/record
     //   (退化为不保护该 slot, 但不崩)。
+    KDEC_TRACE("slot event creation begin count=%d", POOL_SLOTS);
+    int event_failures = 0;
     for (int i = 0; i < POOL_SLOTS; ++i) {
-        if (cudaEventCreateWithFlags(&t_pool.slot_evt[i], cudaEventDisableTiming)
-                != cudaSuccess) {
+        CUresult event_rc = drv_event_create(&t_pool.slot_evt[i]);
+        if (event_rc != CUDA_SUCCESS) {
             t_pool.slot_evt[i] = nullptr;
+            ++event_failures;
         }
     }
+    KDEC_TRACE("slot event creation end failures=%d event0=%p", event_failures,
+               (void*)t_pool.slot_evt[0]);
     t_pool.slot_idx = 0;
     t_pool.inited   = 1;
+    KDEC_TRACE("ensure_thread_pool exit");
 }
 
 static void acquire_slot(uint8_t** d_nonce_out, uint8_t** d_tag_out)
@@ -793,6 +1055,7 @@ static void acquire_slot(uint8_t** d_nonce_out, uint8_t** d_tag_out)
 static void acquire_slot3(uint8_t** d_nonce_out, uint8_t** d_tag_out,
                           uint32_t** d_patched_out, uint32_t* out_idx)
 {
+    KDEC_TRACE("acquire_slot3 begin");
     ensure_thread_pool();
     uint32_t idx = t_pool.slot_idx;
     t_pool.slot_idx = (t_pool.slot_idx + 1) % POOL_SLOTS;
@@ -800,6 +1063,9 @@ static void acquire_slot3(uint8_t** d_nonce_out, uint8_t** d_tag_out,
     *d_tag_out     = t_pool.tag_pool     + idx * SLOT_BYTES;
     *d_patched_out = (uint32_t*)((uint8_t*)t_pool.patched_pool + idx * PATCHED_SLOT_BYTES);
     if (out_idx) *out_idx = idx;
+    KDEC_TRACE("acquire_slot3 end idx=%u nonce=%p tag=%p patched=%p event=%p", idx,
+               (void*)*d_nonce_out, (void*)*d_tag_out, (void*)*d_patched_out,
+               (void*)t_pool.slot_evt[idx]);
 }
 
 struct LayerInfo {
@@ -838,6 +1104,9 @@ static int run_ghash_pipeline(
     const uint8_t* d_tag_expected,
     cudaStream_t   stream)
 {
+    KDEC_TRACE("ghash enter data=%p len=%llu stream=%p expected=%p ok=%p", d_ciphertext,
+               (unsigned long long)data_len, (void*)stream,
+               (const void*)d_tag_expected, (void*)d_ok_out);
     if (data_len == 0) {
         uint8_t* d_zero = nullptr;
         if (cudaMalloc(&d_zero, 16) != cudaSuccess) return -6;
@@ -852,11 +1121,22 @@ static int run_ghash_pipeline(
                 0ull, g_d_rk_ptr, d_nonce, d_tag_out);
         }
         cudaFreeAsync(d_zero, stream);
+        KDEC_TRACE("ghash zero-length exit rc=0");
         return 0;
     }
 
     // 小数据走单 warp 快速路径
     if (g_force_singlewarp || data_len < (uint64_t)SINGLE_WARP_THRESHOLD) {
+        KDEC_TRACE("ghash single-warp launch begin");
+        if (cubin_decrypt_trace_enabled()) {
+            cudaFuncAttributes attrs;
+            KDEC_TRACE("ghash single-warp func-attributes begin kernel=%p",
+                       (const void*)kernel_gcm_singlewarp_verify);
+            cudaError_t attr_rc = cudaFuncGetAttributes(
+                &attrs, (const void*)kernel_gcm_singlewarp_verify);
+            KDEC_TRACE("ghash single-warp func-attributes end rc=%d binary=%d ptx=%d regs=%d",
+                       (int)attr_rc, attrs.binaryVersion, attrs.ptxVersion, attrs.numRegs);
+        }
         if (d_ok_out && d_tag_expected) {
             kernel_gcm_singlewarp_verify<<<1, 32, 0, stream>>>(
                 d_ciphertext, data_len, g_d_rk_ptr, d_nonce, d_tag_expected, d_ok_out);
@@ -865,10 +1145,12 @@ static int run_ghash_pipeline(
                 d_ciphertext, data_len, g_d_rk_ptr, d_nonce, d_tag_out);
         }
         cudaError_t le = cudaGetLastError();
+        KDEC_TRACE("ghash single-warp launch end rc=%d", (int)le);
         if (le != cudaSuccess) {
             fprintf(stderr, "[GHASH SW] launch err=%d %s\n", le, cudaGetErrorString(le));
             return -1;
         }
+        KDEC_TRACE("ghash exit rc=0 path=single-warp");
         return 0;
     }
 
@@ -970,6 +1252,119 @@ static int run_ghash_pipeline(
     return 0;
 }
 
+// Driver-only verification pipeline used from the cubin launch hook.  This
+// function must not call any CUDA Runtime API: the caller may itself be inside
+// libcudart's call into the Driver API.
+static int run_ghash_pipeline_driver_decrypt(
+    const uint8_t* d_ciphertext,
+    uint64_t       data_len,
+    uint8_t*       d_nonce,
+    const uint8_t* d_tag_expected,
+    uint8_t*       d_ok_out,
+    CUstream       stream)
+{
+    KDEC_TRACE("driver ghash enter data=%p len=%llu stream=%p", d_ciphertext,
+               (unsigned long long)data_len, (void*)stream);
+
+    if (data_len == 0) return -7;
+
+    CUdeviceptr data_arg  = (CUdeviceptr)(uintptr_t)d_ciphertext;
+    CUdeviceptr rk_arg    = (CUdeviceptr)(uintptr_t)g_d_rk_ptr;
+    CUdeviceptr nonce_arg = (CUdeviceptr)(uintptr_t)d_nonce;
+    CUdeviceptr tag_arg   = (CUdeviceptr)(uintptr_t)d_tag_expected;
+    CUdeviceptr ok_arg    = (CUdeviceptr)(uintptr_t)d_ok_out;
+
+    if (g_force_singlewarp || data_len < (uint64_t)SINGLE_WARP_THRESHOLD) {
+        void* params[] = {
+            &data_arg, &data_len, &rk_arg, &nonce_arg, &tag_arg, &ok_arg
+        };
+        KDEC_TRACE("driver single-warp launch begin f=%p", (void*)g_drv_singlewarp_verify);
+        CUresult rc = drv_launch(g_drv_singlewarp_verify,
+                                 1, 1, 1, 32, 1, 1, 0, stream, params);
+        KDEC_TRACE("driver single-warp launch end rc=%d", (int)rc);
+        return rc == CUDA_SUCCESS ? 0 : -1;
+    }
+
+    uint64_t num_chunks_64 =
+        (data_len + (uint64_t)CHUNK_SIZE_BYTES - 1ULL) /
+        (uint64_t)CHUNK_SIZE_BYTES;
+    uint64_t K_full_64 = data_len / (uint64_t)CHUNK_SIZE_BYTES;
+    uint32_t r = (uint32_t)(data_len % (uint64_t)CHUNK_SIZE_BYTES);
+    if (num_chunks_64 > 0xFFFFFFFFull) return -7;
+
+    uint32_t num_chunks    = (uint32_t)num_chunks_64;
+    uint32_t K_full        = (uint32_t)K_full_64;
+    uint32_t C_last_blocks = (r > 0) ? ((r + 15u) / 16u) : 0u;
+    uint32_t K_combine     = (r > 0) ? K_full : num_chunks;
+
+    LayerInfo layers[MAX_COMBINE_LAYERS];
+    int n_layers = plan_combine_layers(K_combine, layers);
+    if (K_combine > 1 && n_layers == 0) return -5;
+
+    uint32_t max_partials = num_chunks;
+    for (int L = 0; L < n_layers; ++L) {
+        if (layers[L].num_groups > max_partials)
+            max_partials = layers[L].num_groups;
+    }
+    size_t buf_bytes = (size_t)max_partials * 16u;
+    void *buf_a_ptr = nullptr, *buf_b_ptr = nullptr;
+    CUresult rc = drv_mem_alloc_async(&buf_a_ptr, buf_bytes, stream);
+    if (rc == CUDA_SUCCESS)
+        rc = drv_mem_alloc_async(&buf_b_ptr, buf_bytes, stream);
+    if (rc != CUDA_SUCCESS) {
+        if (buf_a_ptr) drv_mem_free_async(buf_a_ptr, stream);
+        return -6;
+    }
+
+    CUdeviceptr buf_a = (CUdeviceptr)(uintptr_t)buf_a_ptr;
+    CUdeviceptr buf_b = (CUdeviceptr)(uintptr_t)buf_b_ptr;
+    CUdeviceptr h_data = (CUdeviceptr)(uintptr_t)g_d_H_data_powers;
+    void* phase1_params[] = { &data_arg, &data_len, &h_data, &buf_a };
+    rc = drv_launch(g_drv_ghash_phase1, num_chunks, 1, 1, 32, 1, 1,
+                    0, stream, phase1_params);
+
+    CUdeviceptr in_buf = buf_a;
+    CUdeviceptr out_buf = buf_b;
+    for (int L = 0; rc == CUDA_SUCCESS && L < n_layers; ++L) {
+        CUdeviceptr h_layer = (CUdeviceptr)(uintptr_t)
+            (g_d_H_combine_layers + (size_t)L * 32 * 16);
+        uint32_t num_in = layers[L].num_in;
+        uint32_t pad_count = layers[L].pad_count;
+        void* combine_params[] = {
+            &in_buf, &num_in, &pad_count, &h_layer, &out_buf
+        };
+        rc = drv_launch(g_drv_ghash_combine, layers[L].num_groups, 1, 1,
+                        32, 1, 1, 0, stream, combine_params);
+        CUdeviceptr tmp = in_buf;
+        in_buf = out_buf;
+        out_buf = tmp;
+    }
+
+    if (rc == CUDA_SUCCESS) {
+        CUdeviceptr partial = 0;
+        CUdeviceptr h_last = 0;
+        if (r > 0) {
+            partial = buf_a + (size_t)K_full * 16;
+            h_last = (CUdeviceptr)(uintptr_t)
+                (g_d_H_data_powers + (size_t)(C_last_blocks - 1) * 16);
+        }
+        void* finalize_params[] = {
+            &in_buf, &partial, &h_last, &data_len, &rk_arg,
+            &nonce_arg, &tag_arg, &ok_arg
+        };
+        rc = drv_launch(g_drv_finalize_verify, 1, 1, 1, 1, 1, 1,
+                        0, stream, finalize_params);
+    }
+
+    CUresult free_a = drv_mem_free_async(buf_a_ptr, stream);
+    CUresult free_b = drv_mem_free_async(buf_b_ptr, stream);
+    if (rc == CUDA_SUCCESS && (free_a != CUDA_SUCCESS || free_b != CUDA_SUCCESS))
+        rc = free_a != CUDA_SUCCESS ? free_a : free_b;
+
+    KDEC_TRACE("driver ghash exit rc=%d path=multi-block", (int)rc);
+    return rc == CUDA_SUCCESS ? 0 : -1;
+}
+
 
 // =============================================================================
 // 公共 API: GCM encrypt / decrypt (stream 版)
@@ -991,7 +1386,6 @@ int hook_gpu_gcm_encrypt_stream(void*          d_ptr,
         if (!g_initialized) return -10;
     }
     cudaGetLastError();
-
     cudaStream_t s = (cudaStream_t)stream;
 
     uint8_t *d_nonce = nullptr, *d_tag = nullptr;
@@ -1008,9 +1402,11 @@ int hook_gpu_gcm_encrypt_stream(void*          d_ptr,
         uint64_t num_blocks = (data_len + 15ull) >> 4;
         int threads = 256;
         int blocks  = (int)((num_blocks + (uint64_t)threads - 1ULL) / (uint64_t)threads);
+        KDEC_TRACE("ctr launch begin blocks=%d threads=%d", blocks, threads);
         kernel_ctr_xor<<<blocks, threads, 0, s>>>(
             (uint8_t*)d_ptr, data_len, g_d_rk_ptr, d_nonce, 2u);
         cudaError_t le = cudaGetLastError();
+        KDEC_TRACE("ctr launch end rc=%d", (int)le);
         if (le != cudaSuccess) {
             fprintf(stderr, "[GCM_ENC] ctr launch err=%d %s\n", le, cudaGetErrorString(le));
             return -1;
@@ -1042,6 +1438,11 @@ int hook_gpu_gcm_decrypt_stream(void*          d_ptr,
                                 const uint32_t* h_patched_offsets, // 反插桩: 偏移列表(可NULL)
                                 uint32_t        num_patched)       // 反插桩: 列表长度(可0)
 {
+    CUcontext entry_ctx = nullptr;
+    cuCtxGetCurrent(&entry_ctx);
+    KDEC_TRACE("decrypt enter ptr=%p len=%llu stream=%p patched=%u current_ctx=%p init_ctx=%p",
+               d_ptr, (unsigned long long)data_len, stream, num_patched,
+               (void*)entry_ctx, (void*)g_init_ctx);
     if (data_len == 0) {
         if (host_ok_out) host_ok_out[0] = 1u;
         return 0;
@@ -1050,14 +1451,14 @@ int hook_gpu_gcm_decrypt_stream(void*          d_ptr,
         hook_cuda_init();
         if (!g_initialized) return -10;
     }
-    cudaGetLastError();
-
-    cudaStream_t s = (cudaStream_t)stream;
+    CUstream s = (CUstream)stream;
 
     uint8_t *d_nonce = nullptr, *d_tag = nullptr;
     uint32_t *d_patched = nullptr;
     uint32_t slot_idx = 0;
+    KDEC_TRACE("decrypt acquire slot begin");
     acquire_slot3(&d_nonce, &d_tag, &d_patched, &slot_idx);
+    KDEC_TRACE("decrypt acquire slot end idx=%u", slot_idx);
 
     // ★ slot 复用保护: 覆盖 nonce/tag 前, 在【本次解密所用的流 s】上等这个 slot 上次
     //   占用者的 event (它的 GHASH+CTR 已读完 nonce)。解密现在排在应用流上, 少了旧的
@@ -1065,39 +1466,60 @@ int hook_gpu_gcm_decrypt_stream(void*          d_ptr,
     //   一圈回来早已完成, wait 立即放行 (空过, 不阻塞 host/GPU)。首轮该 slot 尚未 record
     //   过, event 处于初始"已完成"态, wait 直接过。NULL (创建失败) 则跳过, 退化不崩。
     if (t_pool.slot_evt[slot_idx]) {
-        cudaStreamWaitEvent(s, t_pool.slot_evt[slot_idx], 0);
+        KDEC_TRACE("slot wait begin stream=%p event=%p", (void*)s,
+                   (void*)t_pool.slot_evt[slot_idx]);
+        CUresult wait_rc = drv_stream_wait_event(s, t_pool.slot_evt[slot_idx]);
+        KDEC_TRACE("slot wait end rc=%d", (int)wait_rc);
+        if (wait_rc != CUDA_SUCCESS) return -2;
     }
 
-    if (cudaMemcpyAsync(d_nonce, h_nonce, 12, cudaMemcpyHostToDevice, s) != cudaSuccess) return -3;
-    if (cudaMemcpyAsync(d_tag, h_tag_expected, 16, cudaMemcpyHostToDevice, s) != cudaSuccess) return -3;
+    KDEC_TRACE("nonce upload begin dst=%p", (void*)d_nonce);
+    CUresult nonce_rc = drv_memcpy_htod_async(d_nonce, h_nonce, 12, s);
+    KDEC_TRACE("nonce upload end rc=%d", (int)nonce_rc);
+    if (nonce_rc != CUDA_SUCCESS) return -3;
+    KDEC_TRACE("tag upload begin dst=%p", (void*)d_tag);
+    CUresult tag_rc = drv_memcpy_htod_async(d_tag, h_tag_expected, 16, s);
+    KDEC_TRACE("tag upload end rc=%d", (int)tag_rc);
+    if (tag_rc != CUDA_SUCCESS) return -3;
 
     // ── 反插桩还原: 必须在 GHASH 之前 (GHASH 要看到加密时的真密文) ──
     //   num_patched==0 (绝大多数段): 整块跳过, 零开销.
     if (num_patched > 0 && h_patched_offsets) {
+        KDEC_TRACE("patched upload/revert begin count=%u", num_patched);
         if (num_patched > (uint32_t)MAX_PATCHED_BLOCKS_PER_SEG_KCU) {
             // 不该发生 (加密端已按同一上限拦截); 防御性拒绝, 不越界写池.
             fprintf(stderr, "[GCM_DEC] num_patched=%u > slot cap %d — abort\n",
                     num_patched, MAX_PATCHED_BLOCKS_PER_SEG_KCU);
             return -5;
         }
-        if (cudaMemcpyAsync(d_patched, h_patched_offsets,
-                            num_patched * sizeof(uint32_t),
-                            cudaMemcpyHostToDevice, s) != cudaSuccess) return -3;
+        CUresult patched_rc = drv_memcpy_htod_async(
+            d_patched, h_patched_offsets,
+            num_patched * sizeof(uint32_t), s);
+        KDEC_TRACE("patched upload end rc=%d", (int)patched_rc);
+        if (patched_rc != CUDA_SUCCESS) return -3;
         int threads = 64;
         int blocks  = (int)((num_patched + threads - 1) / threads);
-        kernel_deinstrument_revert<<<blocks, threads, 0, s>>>(
-            (uint8_t*)d_ptr, d_patched, num_patched, data_len);
-        cudaError_t le = cudaGetLastError();
-        if (le != cudaSuccess) {
-            fprintf(stderr, "[GCM_DEC] revert launch err=%d %s\n",
-                    le, cudaGetErrorString(le));
+        CUdeviceptr data_arg = (CUdeviceptr)(uintptr_t)d_ptr;
+        CUdeviceptr patched_arg = (CUdeviceptr)(uintptr_t)d_patched;
+        void* revert_params[] = {
+            &data_arg, &patched_arg, &num_patched, &data_len
+        };
+        CUresult le = drv_launch(g_drv_deinstrument,
+                                 (unsigned int)blocks, 1, 1,
+                                 (unsigned int)threads, 1, 1,
+                                 0, s, revert_params);
+        KDEC_TRACE("driver revert launch end rc=%d", (int)le);
+        if (le != CUDA_SUCCESS) {
+            fprintf(stderr, "[GCM_DEC] driver revert launch err=%d\n", (int)le);
             return -1;
         }
+        KDEC_TRACE("patched upload/revert end");
     }
 
-    int rc = run_ghash_pipeline((const uint8_t*)d_ptr, data_len,
-                                d_nonce, nullptr,
-                                d_tag, d_tag, s);
+    KDEC_TRACE("ghash call begin");
+    int rc = run_ghash_pipeline_driver_decrypt(
+        (const uint8_t*)d_ptr, data_len, d_nonce, d_tag, d_tag, s);
+    KDEC_TRACE("ghash call end rc=%d", rc);
     if (rc != 0) return rc;
 
     // ★ CTR 解密
@@ -1105,11 +1527,21 @@ int hook_gpu_gcm_decrypt_stream(void*          d_ptr,
         uint64_t num_blocks = (data_len + 15ull) >> 4;
         int threads = 256;
         int blocks  = (int)((num_blocks + (uint64_t)threads - 1ULL) / (uint64_t)threads);
-        kernel_ctr_xor<<<blocks, threads, 0, s>>>(
-            (uint8_t*)d_ptr, data_len, g_d_rk_ptr, d_nonce, 2u);
-        cudaError_t le = cudaGetLastError();
-        if (le != cudaSuccess) {
-            fprintf(stderr, "[GCM_DEC] ctr launch err=%d %s\n", le, cudaGetErrorString(le));
+        KDEC_TRACE("decrypt ctr launch begin blocks=%d threads=%d", blocks, threads);
+        CUdeviceptr data_arg = (CUdeviceptr)(uintptr_t)d_ptr;
+        CUdeviceptr rk_arg = (CUdeviceptr)(uintptr_t)g_d_rk_ptr;
+        CUdeviceptr nonce_arg = (CUdeviceptr)(uintptr_t)d_nonce;
+        uint32_t ctr_start = 2u;
+        void* ctr_params[] = {
+            &data_arg, &data_len, &rk_arg, &nonce_arg, &ctr_start
+        };
+        CUresult le = drv_launch(g_drv_ctr,
+                                 (unsigned int)blocks, 1, 1,
+                                 (unsigned int)threads, 1, 1,
+                                 0, s, ctr_params);
+        KDEC_TRACE("decrypt ctr launch end rc=%d", (int)le);
+        if (le != CUDA_SUCCESS) {
+            fprintf(stderr, "[GCM_DEC] driver ctr launch err=%d\n", (int)le);
             return -1;
         }
     }
@@ -1118,16 +1550,20 @@ int hook_gpu_gcm_decrypt_stream(void*          d_ptr,
     //   本 slot 的 event: 触发即代表 GHASH 与 CTR 都已读完 nonce → 此 slot 可被下次
     //   acquire 安全覆盖。record 在同一条流 s 上, 保证排在上面 CTR 之后。
     if (t_pool.slot_evt[slot_idx]) {
-        cudaEventRecord(t_pool.slot_evt[slot_idx], s);
+        KDEC_TRACE("slot event record begin event=%p stream=%p",
+                   (void*)t_pool.slot_evt[slot_idx], (void*)s);
+        CUresult record_rc = drv_event_record(t_pool.slot_evt[slot_idx], s);
+        KDEC_TRACE("slot event record end rc=%d", (int)record_rc);
+        if (record_rc != CUDA_SUCCESS) return -2;
     }
 
     if (host_ok_out) {
-        cudaError_t e4 = cudaMemcpyAsync(host_ok_out, d_tag, 1,
-                                          cudaMemcpyDeviceToHost, s);
-        if (e4 != cudaSuccess) {
-            fprintf(stderr, "[GCM_DEC] ok DtoH err=%d\n", e4); return -4;
+        CUresult e4 = drv_memcpy_dtoh_async(host_ok_out, d_tag, 1, s);
+        if (e4 != CUDA_SUCCESS) {
+            fprintf(stderr, "[GCM_DEC] driver ok DtoH err=%d\n", (int)e4); return -4;
         }
     }
+    KDEC_TRACE("decrypt exit rc=0");
     return 0;
 }
 

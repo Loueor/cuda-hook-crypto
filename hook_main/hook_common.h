@@ -104,6 +104,7 @@ typedef struct {
     // 加解密开关 (拦截但是否真做 GCM)
     bool encrypt_copy;         // HOOK_ENCRYPT_COPY    (默认 true)
     bool encrypt_cubin;        // HOOK_ENCRYPT_CUBIN   (默认 true)
+    bool copy_fail_closed;     // enforced true; 加密失败禁止明文回退
 
     // 日志
     hook_log_level_t  log_level;       // HOOK_LOG_LEVEL  (默认 WARN)
@@ -182,6 +183,12 @@ bool hook_cpu_aes_gcm_encrypt(uint8_t* data, uint64_t len,
                                const uint8_t* key, const uint8_t* nonce,
                                uint8_t tag_out[16]);
 
+// Out-of-place form used by HtoD: application plaintext is read directly and
+// the hidden pinned staging slot receives ciphertext only.
+bool hook_cpu_aes_gcm_encrypt_to(const uint8_t* src, uint8_t* dst, uint64_t len,
+                                  const uint8_t* key, const uint8_t* nonce,
+                                  uint8_t tag_out[16]);
+
 int hook_cpu_aes_gcm_decrypt(uint8_t* data, uint64_t len,
                               const uint8_t* key, const uint8_t* nonce,
                               const uint8_t tag[16]);
@@ -211,6 +218,65 @@ typedef struct {
     uint64_t copy_dtoh_count;
     uint64_t copy_dtoh_bytes;
     uint64_t copy_passthrough_count;     // 因 ENABLE/ENCRYPT 关闭走 passthrough
+    uint64_t copy_encrypt_failed;
+    uint64_t copy_decrypt_failed;
+    uint64_t copy_auth_failed;
+    uint64_t copy_plaintext_fallback;    // 安全模式下应恒为 0
+    uint64_t copy_context_poisoned;
+    uint64_t copy_context_fail_fast;
+    uint64_t copy_host_pool_quarantined;
+    uint64_t copy_device_pool_quarantined;
+    uint64_t copy_direction_unknown;
+    uint64_t copy_ptds_observed;
+    uint64_t copy_ptsz_observed;
+    uint64_t copy_2d_observed;
+    uint64_t copy_3d_observed;
+    uint64_t copy_async_submitted;
+    uint64_t copy_async_completed;
+    uint64_t copy_async_failed;
+    uint64_t copy_async_inflight_peak;
+    uint64_t copy_pinned_pool_acquires;
+    uint64_t copy_pinned_pool_reuses;
+    uint64_t copy_pinned_pool_grows;
+    uint64_t copy_pinned_pool_releases;
+    uint64_t copy_pinned_pool_trims;
+    uint64_t copy_pinned_pool_exhausted;
+    uint64_t copy_pinned_pool_peak_bytes;
+    uint64_t copy_pinned_pool_peak_slots;
+    uint64_t copy_device_pool_acquires;
+    uint64_t copy_device_pool_reuses;
+    uint64_t copy_device_pool_grows;
+    uint64_t copy_device_pool_releases;
+    uint64_t copy_device_pool_trims;
+    uint64_t copy_device_pool_exhausted;
+    uint64_t copy_device_pool_peak_bytes;
+    uint64_t copy_device_pool_peak_slots;
+    uint64_t copy_timing_samples;
+    uint64_t copy_timing_init_ns;
+    uint64_t copy_timing_host_stage_ns;
+    uint64_t copy_timing_cpu_encrypt_ns;
+    uint64_t copy_timing_htod_ns;
+    uint64_t copy_timing_gpu_decrypt_ns;
+    uint64_t copy_dtoh_timing_samples;
+    uint64_t copy_dtoh_timing_init_ns;
+    uint64_t copy_dtoh_timing_gpu_stage_ns;
+    uint64_t copy_dtoh_timing_gpu_encrypt_ns;
+    uint64_t copy_dtoh_timing_host_pool_ns;
+    uint64_t copy_dtoh_timing_pcie_ns;
+    uint64_t copy_dtoh_timing_cpu_decrypt_ns;
+    uint64_t copy_dtoh_timing_host_commit_ns;
+    uint64_t copy_htod_bucket_samples[4];
+    uint64_t copy_htod_bucket_host_stage_ns[4];
+    uint64_t copy_htod_bucket_cpu_encrypt_ns[4];
+    uint64_t copy_htod_bucket_pcie_ns[4];
+    uint64_t copy_htod_bucket_gpu_decrypt_ns[4];
+    uint64_t copy_dtoh_bucket_samples[4];
+    uint64_t copy_dtoh_bucket_gpu_stage_ns[4];
+    uint64_t copy_dtoh_bucket_gpu_encrypt_ns[4];
+    uint64_t copy_dtoh_bucket_host_pool_ns[4];
+    uint64_t copy_dtoh_bucket_pcie_ns[4];
+    uint64_t copy_dtoh_bucket_cpu_decrypt_ns[4];
+    uint64_t copy_dtoh_bucket_host_commit_ns[4];
 
     // CUBIN
     uint64_t cubin_modules_loaded;

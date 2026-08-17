@@ -1,5 +1,7 @@
 # Hook_Driver_API_DEMO
 
+> 文档导航：工作区入口见 `../DOCS.md`；UVA 当前设计见 `UVA-current.md`；`UVA-report.md` 保留历史实验过程。涉及 mapped pinned、Managed、VMM、shadow、write-back 时不要只依据历史报告的早期章节。
+
 ## 文件结构
 
 ```bash
@@ -56,6 +58,11 @@
 │   ├── hook_copy.c
 │   └── hook_copy.h
 │
+├── hook_uva/                     # UVA / Managed / VMM 观测与保护
+│   ├── hook_uva.c/h              # API hook、launch scanner、shadow/write-back
+│   ├── hook_uva_observe.c/h      # allocation/mapping registry 与可选 dump
+│   └── hook_uva_page.c/h         # page-isolated shadow dirty tracking
+│
 ├── hook_main/                    # 主框架 & 工具入口
 │   ├── hook_main.c               # 主入口
 │   ├── hook_dispatch.c/h         # 调度分发
@@ -85,9 +92,18 @@
 | 主干实现 | `hook_main/` | 工具主入口与核心逻辑：调度、内核、调试、原语封装 |
 | 数据 copy 拦截 | `hook_copy/` | 数据 copy 链路的拦截代码 |
 | cubin 加载拦截 | `hook_cubin/` | cubin 加载链路的拦截：解析、加载、JIT、patch、启动、fatbin 解压 |
+| UVA/UM/VMM | `hook_uva/` | mapped/Managed/VMM 生命周期、caller 追溯、kernel 参数关联和可选 shadow 保护 |
 | 密钥协商 | `cukex/` | 密钥协商（handshake / KDF / DH / 认证）的 host 与 device 逻辑 |
 | 加解密算法 | `aes/` | 加解密链路使用的 AES-GCM-128 算法 |
 | 完整性验证 | `Integrity_verification/` | 完整性验证逻辑：opcode 发现、SASS 编译、cubin patch |
+
+### UVA 当前状态
+
+- 默认观测 registry 独立于 `HOOK_UVA_ENCRYPT`，不会因关闭保护而丢失 allocation/mapping 生命周期。
+- `HOOK_UVA_BACKTRACE=1` 记录各 UVA API 的 native caller；launch scanner 将指针参数关联到 allocation ID、kind 和 offset。
+- `HOOK_UVA_ENCRYPT=1` 才启用 shadow、GPU decrypt、kernel 参数替换和 write-back；`HOOK_UVA_PAGE_TRACK=1` 是额外的 dirty tracking 优化。
+- 明文 dump 默认关闭，只在显式设置 `HOOK_UVA_DUMP_DIR` 时写入独立文件。
+- 最新真实 workload：vLLM 0.26 有 156 个 mapped pinned 参数命中；SGLang 0.5.16 的 mapped、Managed、VMM 命中均为 0。完整数字和已知缺口见 `UVA-current.md`。
 
 
 
@@ -95,11 +111,31 @@
 
 ## 编译
 
+CUDA 13 当前推荐使用纯 Driver host 的 noreg 构建。不要把普通 `all` 目标生成的
+nvcc host-stub/fatbin 注册链与已冻结的 CUDA 13 Runtime 冲突问题混在一起：
+
 ```bash
-make clean && make all
+make CUDA_HOME=/usr/local/cuda-13.0 GPU_ARCH=sm_89 noreg-release
 ```
 
-编译产物为 `libhook_sm_xx.so`（`sm_xx` 对应目标 GPU 架构，如 `sm_90`）。
+该目标先生成兼容旧脚本的根目录产物
+`libhook_sm_89_cuda13_noreg.so`，检查 ELF 中不存在
+`__cudaRegisterFunction`、`__cudaRegisterFatBinary` 和 `__cudaGetKernel`，然后发布到：
+
+```text
+build/sm_89/cuda13-noreg/
+├── libhook_sm_89_cuda13_noreg.so
+├── SHA256SUMS
+└── BUILD-INFO.txt
+```
+
+`make clean` 只清理编译中间产物，不删除上述已发布文件；如需清理必须显式运行
+`make GPU_ARCH=sm_89 clean-release`。稳定库
+`/home/guanghui/LLM_test/cuda-hook-crypto-main/libhook_sm_89.so` 不属于该构建目录，
+任何开发目标都不会覆盖它。
+
+普通 `make all`/`libhook_sm_xx.so` 仍保留给非 CUDA 13 路径和历史实验，当前不是
+CUDA 13 vLLM 回归的推荐入口。
 
 ### 使用
 
@@ -195,6 +231,18 @@ LD_PRELOAD=./libhook_sm_xx.so <用户程序>
 | `CUKEX_BLOCK_SIZE` | `-1`（自动） |  原语完整性校验的 GPU block 维度。 |
 | `CUKEX_VERIFY_KEY` | off |  完整性计算结束后CPU侧和GPU交换结果检验是否正确 |
 | `CUKEX_HS_LOG` | off |  打印握手 / 密钥协商过程日志；|
+
+`CUKEX_GRID_SIZE=1`、`CUKEX_BLOCK_SIZE=1` 仅用于诊断。它只执行一条 checksum
+轨迹，虽然能把本机一次初始化从约 134 秒降到约 0.2 秒，但完整性覆盖模型会报告
+`cycle perf` 接近 0%，而且独立内存轨迹数量也大幅减少，不可当作正式保护配置。
+`cycle perf` 是占用率/周期效率估计，不是覆盖率本身；低覆盖结论来自算法只剩一条
+轨迹。这里的 grid/block 控制的是完整性
+checksum kernel；`hook_cuda_init` 最后用于展开 16 字节 AES key material 的
+`gpu_init_keymat<<<1,1>>>` 是另一个很小的 kernel，不是两分钟延迟的来源。
+
+auto 配置的主要启动成本来自 CPU reference checksum：GPU 的每条校验轨迹包含固定
+100,000 轮状态机，CPU 还要重演全部并行轨迹以得到独立参考 checksum。该工作只在
+进程第一次受保护 copy 时执行一次，但目前仍是生产启动延迟，需要单独优化。
 
 
 ## 功能实现
@@ -470,4 +518,16 @@ CUDA graph 打乱了"launch 时解密"的设计：graph capture 期间的 launch
 
 cubin 链路的 GPU 解密与 copy 链路**共用** `hook_kernels.cu` 里的 per-thread nonce/tag slot 池和专用解密流；两者最终都调 `hook_gpu_gcm_*_stream`。cubin 额外用到 slot 池里的 patched 偏移字段做反插桩还原（copy 不涉及）。密钥同样来自 CUKEX 原语派生的那份（首次 load/launch 触发 `hook_cuda_init`），全链路一把密钥。
 
+## 2026-08-18 CUDA 13 noreg copy 路径现状
 
+CUDA 13 开发版以 `make CUDA_HOME=/usr/local/cuda-13.0 GPU_ARCH=sm_89 noreg-release` 为推荐构建入口。实验统一设置 `CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1` 以缩短回归；生产目标仍是 auto，二者的完整性轨迹覆盖和初始化时间不可等同。
+
+HtoD 当前从应用 src 直接执行 out-of-place AES-GCM，把密文写入 context-owned pinned slot，然后密文 HtoD 并在 GPU 认证解密。成功路径不再复制一份 host 明文，也不再全量清零只含密文的 slot；失败路径仍 fail-closed 并在可安全回收时清除 slot。DtoH 使用 context-owned device staging 和 pinned authentication staging，认证成功后才提交到应用目标。
+
+受保护入口包括定向 linear base/PTDS/PTSZ、通用 `cuMemcpy*`、以及 host↔linear DEVICE/UNIFIED 的 2D/3D variant。Runtime `cudaMemcpy*` 通过 libcudart 查询 Driver variant 间接覆盖，不直接导出 Runtime wrapper。host↔CUDA array 目前返回 `CUDA_ERROR_NOT_SUPPORTED`，未知通用 copy 方向 fail-closed。native-like async 已完成；任意 `cuCtxCreate` context 的 per-context 密码资源仍未完成，HOST-backed VMM direct PCIe access 仍为观察模式。
+
+### Native-like Async completion
+
+Async copy 现已不在原 API 返回前调用 stream synchronize。HtoD CPU AES 后提交密文 copy、GPU verify 和条件 CTR；tag mismatch 时 GPU 目标保持密文。DtoH 在 stream 内提交 GPU staging/encrypt、密文 DtoH 和 CPU host-function 认证，只有认证成功才提交应用 dst。每项操作由 pending registry 与内部 completion event 持有 slot，随后在 stream/event/context synchronize/query 或下一次 copy 的 non-blocking reap 中回收；异步认证错误在该合法完成边界返回并 poison context。
+
+测试仍统一使用 `CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1`；production 目标为 auto。任意 `cuCtxCreate` context 的密码资源管理仍未完成，不能把 copy pending registry 的 per-context key 等同于 per-context CUKEX/module/key。

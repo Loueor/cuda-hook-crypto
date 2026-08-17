@@ -33,6 +33,7 @@
 #include "hook_cubin_launch.h"
 #include "hook_dbg.h"   // ★ DEBUG: dump+diff before decrypt
 #include "hook_cubin_patch.h"   // ★ patch 模式: DUMP 标签文字区分
+#include "hook_uva.h"   // ★ C2.1: pre_launch UVA arg scanner
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +43,25 @@
 
 #define LOG_MODULE      "LAUNCH"
 #define LOG_MODULE_BIT  LOG_MODULE_CUBIN
+
+// Opt-in, flush-on-every-line trace for diagnosing a host-side stall inside
+// the first encrypted-kernel launch.  Keep this independent of LOG_LEVEL so
+// the last completed CUDA call is always visible in a killed/timeout process.
+static int g_decrypt_trace = -1;
+static int decrypt_trace_enabled(void)
+{
+    if (g_decrypt_trace < 0) {
+        const char* v = getenv("HOOK_CUBIN_DECRYPT_TRACE");
+        g_decrypt_trace = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return g_decrypt_trace;
+}
+#define DEC_TRACE(fmt, ...) do {                                              \
+    if (decrypt_trace_enabled()) {                                            \
+        fprintf(stderr, "[DEC-TRACE/LAUNCH] " fmt "\n", ##__VA_ARGS__);    \
+        fflush(stderr);                                                       \
+    }                                                                         \
+} while (0)
 
 
 // ─────────────────────────────────────────────────────────────────
@@ -112,6 +132,7 @@ typedef CUresult (*cuStreamIsCapturing_func)  (CUstream, CUstreamCaptureStatus*)
 // ★ cuStreamGetCaptureInfo v1 签名 (3 参): status + id 出参. id 我们不用, 但签名要对.
 typedef CUresult (*cuStreamGetCaptureInfo_func)(CUstream, CUstreamCaptureStatus*, cuuint64_t*);
 typedef CUresult (*cuStreamSynchronize_func)  (CUstream);
+typedef CUresult (*cuCtxSetCurrent_func)       (CUcontext);
 
 // ★ 异步解密事件排序所需的 driver 符号
 typedef CUresult (*cuEventCreate_func)        (CUevent*, unsigned int);
@@ -149,6 +170,7 @@ static cuStreamIsCapturing_func        real_cuStreamIsCapturing_ptsz   = NULL;
 static cuStreamGetCaptureInfo_func     real_cuStreamGetCaptureInfo      = NULL;
 static cuStreamGetCaptureInfo_func     real_cuStreamGetCaptureInfo_ptsz = NULL;
 static cuStreamSynchronize_func        real_cuStreamSynchronize        = NULL;
+static cuCtxSetCurrent_func            real_cuCtxSetCurrent            = NULL;
 
 // ★ 异步解密事件排序
 static cuEventCreate_func              real_cuEventCreate              = NULL;
@@ -181,6 +203,7 @@ extern int hook_gpu_gcm_decrypt_stream(void* d_ptr, uint64_t data_len,
 extern const uint8_t* hook_get_key(void);
 // ★ 专用解密流 (hook_kernels.cu 提供). NULL = 创建失败, 回退默认流.
 extern void* hook_get_decrypt_stream(void);
+extern void* hook_get_init_context(void);
 static int is_capturing_stream(CUstream stream);
 
 // =============================================================================
@@ -609,6 +632,11 @@ void hook_cubin_dump_at_load(const char* name, CUfunction f)
 static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
                                    int use_app_stream)
 {
+    DEC_TRACE("meta-enter name='%s' stream=%p is_oob=%d use_app_stream=%d "
+              "num_segs=%u decrypted=%u",
+              m ? m->name : "(null)", stream, is_oob, use_app_stream,
+              m ? m->num_segs : 0u,
+              m ? (unsigned)__atomic_load_n(&m->decrypted, __ATOMIC_ACQUIRE) : 0u);
     // ★ 双保险: 即便上层漏判, 只要 stream 正在 capture, 一律踢回专用流 + host sync,
     //   绝不把解密录进 graph (否则 replay 时在明文上二次解密 → 崩)。
     //   is_capturing_stream 已处理 PTDS (4-API 取并集)。
@@ -633,6 +661,8 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
               m->name, (void*)m->func_handle);
         return -1;
     }
+    DEC_TRACE("meta-address name='%s' gpu_addr=%p code_size=%u",
+              m->name, gpu_addr, m->code_size);
 
     LOG_D("decrypt %s '%s' gpu_addr=%p num_segs=%u",
           is_oob ? "(oob)" : "(on stream)", m->name, gpu_addr, m->num_segs);
@@ -657,11 +687,17 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
         dec_stream = hook_get_decrypt_stream();    // 专用解密流 (OOB/capturing)
         if (!dec_stream) dec_stream = stream;
     }
+    DEC_TRACE("stream-selected name='%s' app_stream=%p dec_stream=%p",
+              m->name, stream, dec_stream);
 
     int seg_failures = 0;
     for (uint32_t i = 0; i < m->num_segs; ++i) {
         const crypto_segment_t* s = &m->segs[i];
         void* seg_addr = (uint8_t*)gpu_addr + s->offset;
+        DEC_TRACE("seg-before name='%s' index=%u/%u addr=%p off=0x%x len=%u "
+                  "patched=%u",
+                  m->name, i, m->num_segs, seg_addr, s->offset, s->length,
+                  s->num_patched);
 
         // ★ DEBUG: 解密前比对 GPU 字节 vs 加密 snapshot.
         //   gate 在 HOOK_DEBUG_DIFF=1, 不开 = 立即返回 no-op.
@@ -672,6 +708,7 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
         int r = hook_gpu_gcm_decrypt_stream(seg_addr, s->length,
                                              s->nonce, s->tag, NULL, dec_stream,
                                              s->patched_blocks, s->num_patched);
+        DEC_TRACE("seg-after name='%s' index=%u rc=%d", m->name, i, r);
         if (r != 0) {
             LOG_E("decrypt FAIL seg[%u/%u] '%s' off=0x%x len=%u rc=%d",
                   i, m->num_segs, m->name, s->offset, s->length, r);
@@ -691,7 +728,10 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
     if (real_cuEventCreate && real_cuEventRecord && m->num_segs > 0) {
         if (!m->done_evt) {
             CUevent ev = NULL;
+            DEC_TRACE("done-event-create-before name='%s'", m->name);
             CUresult ce = real_cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING);
+            DEC_TRACE("done-event-create-after name='%s' rc=%d event=%p",
+                      m->name, (int)ce, (void*)ev);
             if (ce == 0 && ev) {
                 m->done_evt = (void*)ev;
             } else {
@@ -700,7 +740,10 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
             }
         }
         if (m->done_evt) {
+            DEC_TRACE("done-event-record-before name='%s' event=%p stream=%p",
+                      m->name, m->done_evt, dec_stream);
             CUresult re = real_cuEventRecord((CUevent)m->done_evt, (CUstream)dec_stream);
+            DEC_TRACE("done-event-record-after name='%s' rc=%d", m->name, (int)re);
             if (re == 0) {
                 have_event = 1;
                 __atomic_store_n(&m->evt_valid, 1, __ATOMIC_RELEASE);
@@ -715,10 +758,14 @@ static int decrypt_one_meta_locked(kernel_meta_t* m, void* stream, int is_oob,
     //   同步兜底, 保证正确性 (代价是 host 阻塞)。有 event 时【绝不】在这里 host sync,
     //   那正是异步的意义。OOB 路径无 launch 流可等, 同样靠 event; event 不可用才 sync。
     if (!have_event && real_cuStreamSynchronize) {
+        DEC_TRACE("fallback-sync-before name='%s' stream=%p", m->name, dec_stream);
         real_cuStreamSynchronize((CUstream)dec_stream);
+        DEC_TRACE("fallback-sync-after name='%s'", m->name);
     }
 
     __atomic_store_n(&m->decrypted, 1, __ATOMIC_RELEASE);
+    DEC_TRACE("meta-exit name='%s' failures=%d have_event=%d",
+              m->name, seg_failures, have_event);
     return (seg_failures > 0) ? -1 : 0;
 }
 
@@ -738,13 +785,20 @@ static void wait_meta_events_on_stream(kernel_meta_t* m, void* stream)
     }
     // root 自身
     if (__atomic_load_n(&m->evt_valid, __ATOMIC_ACQUIRE) && m->done_evt) {
+        DEC_TRACE("consumer-wait-root-before name='%s' stream=%p event=%p",
+                  m->name, stream, m->done_evt);
         real_cuStreamWaitEvent((CUstream)stream, (CUevent)m->done_evt, 0);
+        DEC_TRACE("consumer-wait-root-after name='%s'", m->name);
     }
     // 直接 callee (闭包解密时它们也各自 record 了 event)
     for (uint32_t i = 0; i < m->num_callees; ++i) {
         kernel_meta_t* c = m->callees[i];
         if (c && __atomic_load_n(&c->evt_valid, __ATOMIC_ACQUIRE) && c->done_evt) {
+            DEC_TRACE("consumer-wait-callee-before root='%s' callee='%s' "
+                      "stream=%p event=%p", m->name, c->name, stream, c->done_evt);
             real_cuStreamWaitEvent((CUstream)stream, (CUevent)c->done_evt, 0);
+            DEC_TRACE("consumer-wait-callee-after root='%s' callee='%s'",
+                      m->name, c->name);
         }
     }
 }
@@ -802,6 +856,109 @@ static void decrypt_closure(kernel_meta_t* root, void* stream, int is_oob)
     #undef MAX_CLOSURE_NODES
 }
 
+// CUDA 13 libcudart may keep per-thread launch state active while calling the
+// Driver entry point.  Even Driver-only nested work on that same thread can
+// prevent the outer Runtime call from completing.  A fixed worker performs
+// the complete decrypt closure on the primary context and synchronizes the
+// private decrypt stream before waking the intercepted application thread.
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t  have_job;
+    pthread_cond_t  finished;
+    pthread_t       thread;
+    CUfunction      func;
+    kernel_meta_t*  meta;
+    int             pending;
+    int             done;
+    int             started;
+    int             failed;
+} decrypt_worker_t;
+
+static decrypt_worker_t g_dec_worker = {
+    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_COND_INITIALIZER,
+    PTHREAD_COND_INITIALIZER,
+    (pthread_t)0, NULL, NULL, 0, 0, 0, 0
+};
+static pthread_once_t g_dec_worker_once = PTHREAD_ONCE_INIT;
+static int g_decrypt_worker_enabled = 0;
+
+static void* decrypt_worker_main(void* unused)
+{
+    (void)unused;
+    CUcontext ctx = (CUcontext)hook_get_init_context();
+    CUresult ctx_rc = (ctx && real_cuCtxSetCurrent)
+        ? real_cuCtxSetCurrent(ctx) : (CUresult)-1;
+    DEC_TRACE("worker-start ctx=%p rc=%d", (void*)ctx, (int)ctx_rc);
+
+    pthread_mutex_lock(&g_dec_worker.mutex);
+    if (ctx_rc != 0) g_dec_worker.failed = 1;
+    for (;;) {
+        while (!g_dec_worker.pending)
+            pthread_cond_wait(&g_dec_worker.have_job, &g_dec_worker.mutex);
+
+        CUfunction f = g_dec_worker.func;
+        kernel_meta_t* m = g_dec_worker.meta;
+        g_dec_worker.pending = 0;
+        pthread_mutex_unlock(&g_dec_worker.mutex);
+
+        int previous_in_hook = g_in_hook;
+        g_in_hook = 1;
+        DEC_TRACE("worker-job-before name='%s' f=%p", m ? m->name : "(null)",
+                  (void*)f);
+        if (!g_dec_worker.failed && m) {
+            force_kernel_load(f);
+            // NULL application stream forces the private decrypt stream while
+            // preserving first-launch accounting (is_oob=0).
+            decrypt_closure(m, NULL, 0);
+            if (real_cuStreamSynchronize) {
+                void* ds = hook_get_decrypt_stream();
+                CUresult sync_rc = real_cuStreamSynchronize((CUstream)ds);
+                DEC_TRACE("worker-job-sync name='%s' stream=%p rc=%d",
+                          m->name, ds, (int)sync_rc);
+                if (sync_rc != 0) g_dec_worker.failed = 1;
+            }
+        }
+        DEC_TRACE("worker-job-after name='%s' failed=%d", m ? m->name : "(null)",
+                  g_dec_worker.failed);
+        g_in_hook = previous_in_hook;
+
+        pthread_mutex_lock(&g_dec_worker.mutex);
+        g_dec_worker.done = 1;
+        pthread_cond_signal(&g_dec_worker.finished);
+    }
+    return NULL;
+}
+
+static void decrypt_worker_start_once(void)
+{
+    int rc = pthread_create(&g_dec_worker.thread, NULL, decrypt_worker_main, NULL);
+    if (rc == 0) {
+        g_dec_worker.started = 1;
+    } else {
+        g_dec_worker.failed = 1;
+        LOG_E("decrypt worker pthread_create failed rc=%d", rc);
+    }
+}
+
+static int decrypt_on_worker(CUfunction f, kernel_meta_t* m)
+{
+    pthread_once(&g_dec_worker_once, decrypt_worker_start_once);
+    if (!g_dec_worker.started || g_dec_worker.failed) return -1;
+
+    pthread_mutex_lock(&g_dec_worker.mutex);
+    g_dec_worker.func = f;
+    g_dec_worker.meta = m;
+    g_dec_worker.done = 0;
+    g_dec_worker.pending = 1;
+    pthread_cond_signal(&g_dec_worker.have_job);
+    while (!g_dec_worker.done)
+        pthread_cond_wait(&g_dec_worker.finished, &g_dec_worker.mutex);
+    int failed = g_dec_worker.failed;
+    pthread_mutex_unlock(&g_dec_worker.mutex);
+    return failed ? -1 : 0;
+}
+
 // ★ capture 检测调试开关: 1=每次 launch 打印 4 个 API 的返回 (日志巨大, 仅定位用);
 //   0=静默。改这一个值即可关。默认 1 (你要求"都打印")。
 static int g_cap_debug = 1;
@@ -817,8 +974,25 @@ static void ensure_decrypted_on_stream(CUfunction f, kernel_meta_t* m, void* str
     if (__atomic_load_n(&m->decrypted, __ATOMIC_ACQUIRE) &&
         m->num_callees == 0) return;
     LOG_D("ensure '%s' on stream=%p (callees=%u)", m->name, stream, m->num_callees);
+    if (g_decrypt_worker_enabled) {
+        DEC_TRACE("ensure-worker-before name='%s' f=%p", m->name, (void*)f);
+        int worker_rc = decrypt_on_worker(f, m);
+        DEC_TRACE("ensure-worker-after name='%s' rc=%d", m->name, worker_rc);
+        if (worker_rc == 0) {
+            // The worker synchronized the private decrypt stream, so no event
+            // insertion or CUDA call is needed on the Runtime callback thread.
+            __atomic_fetch_add(&g_hook_stats.cubin_decrypt_first_triggers, 1,
+                               __ATOMIC_RELAXED);
+            return;
+        }
+        LOG_E("decrypt worker failed for '%s'; falling back to inline path", m->name);
+    }
+    DEC_TRACE("ensure-force-load-before name='%s' f=%p stream=%p", m->name, f, stream);
     force_kernel_load(f);
+    DEC_TRACE("ensure-force-load-after name='%s'", m->name);
+    DEC_TRACE("ensure-closure-before name='%s'", m->name);
     decrypt_closure(m, stream, 0);
+    DEC_TRACE("ensure-closure-after name='%s'", m->name);
 
     // ★ 异步排序 (取代旧的 host cuStreamSynchronize):
     //   解密已排到【专用解密流】并 record 了 done_evt。这里把本次 launch 所用的
@@ -826,13 +1000,18 @@ static void ensure_decrypted_on_stream(CUfunction f, kernel_meta_t* m, void* str
     //   host 不阻塞。无论目标 kernel 之后走哪条 stream, 只要它 launch 前调了本函数
     //   (每个 launch 入口都调), .text 都保证已解密。跨线程共享 callee 也安全: 见
     //   wait_meta_events_on_stream 会等所有 callee 的 event。
+    DEC_TRACE("ensure-consumer-wait-before name='%s'", m->name);
     wait_meta_events_on_stream(m, stream);
+    DEC_TRACE("ensure-consumer-wait-after name='%s'", m->name);
 
     // ★ 兼容开关: HOOK_SYNC_AFTER_DECRYPT=1 时【额外】做一次 host 同步 (调试/兜底,
     //   例如 event 符号缺失的老 driver)。默认 0 = 纯异步, 不阻塞 host。
     if (g_sync_after_decrypt && real_cuStreamSynchronize) {
         void* ds = hook_get_decrypt_stream();
-        real_cuStreamSynchronize((CUstream)(ds ? ds : stream));
+        DEC_TRACE("ensure-sync-before name='%s' stream=%p", m->name,
+                  ds ? ds : stream);
+        CUresult sync_rc = real_cuStreamSynchronize((CUstream)(ds ? ds : stream));
+        DEC_TRACE("ensure-sync-after name='%s' rc=%d", m->name, (int)sync_rc);
     }
     __atomic_fetch_add(&g_hook_stats.cubin_decrypt_first_triggers, 1, __ATOMIC_RELAXED);
 }
@@ -1046,6 +1225,16 @@ CUresult HOOK_cuLibraryGetUnifiedFunction(void** fptr_out, void* lib, const char
 // Launch 系列 hook (3 个变体)
 // =============================================================================
 
+static CUresult finish_uva_launch(hook_uva_launch_ctx_t* ctx,
+                                  CUresult launch_rc)
+{
+    if (!ctx || ctx->n_swaps <= 0) return launch_rc;
+    CUresult cleanup_rc = hook_uva_post_launch_cleanup(ctx, launch_rc == 0);
+    /* Preserve the original launch error.  Once submission succeeds, however,
+     * write-back/synchronize/authentication failure is the operation result. */
+    return launch_rc != 0 ? launch_rc : cleanup_rc;
+}
+
 CUresult HOOK_cuLaunchKernel(CUfunction f,
     unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
@@ -1053,15 +1242,31 @@ CUresult HOOK_cuLaunchKernel(CUfunction f,
     void** params, void** extra)
 {
     HOOK_API_HIT(HOOK_API_cuLaunchKernel);
+    DEC_TRACE("driver-launch-enter f=%p stream=%p in_hook=%d", (void*)f,
+              (void*)stream, g_in_hook);
     if (g_in_hook)
         __atomic_fetch_add(&g_hook_stats.cubin_launch_internal, 1, __ATOMIC_RELAXED);
     else
         __atomic_fetch_add(&g_hook_stats.cubin_launch_app, 1, __ATOMIC_RELAXED);
+    // ★ C2.1/C2.2: UVA arg scanner + encrypt-swap (env-gated, 默认零开销)
+    hook_uva_launch_ctx_t uva_ctx = {0};
+    DEC_TRACE("driver-launch-uva-scan-before f=%p in_hook=%d", (void*)f, g_in_hook);
+    if (hook_uva_pre_launch_scan((void*)f, params, (void*)stream, &uva_ctx)) {
+        return (CUresult)801;   // STRICT refuse (scanner 已 cleanup ctx)
+    }
+    DEC_TRACE("driver-launch-uva-scan-after f=%p swaps=%u", (void*)f,
+              (unsigned)uva_ctx.n_swaps);
+    CUresult _final_rc;
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
         || !real_cuLaunchKernel) {
-        return real_cuLaunchKernel
+        DEC_TRACE("driver-launch-passthrough-before f=%p real=%p in_hook=%d",
+                  (void*)f, (void*)real_cuLaunchKernel, g_in_hook);
+        _final_rc = real_cuLaunchKernel
              ? real_cuLaunchKernel(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra)
              : (CUresult)-1;
+        DEC_TRACE("driver-launch-passthrough-after f=%p rc=%d", (void*)f,
+                  (int)_final_rc);
+        goto _uva_cleanup;
     }
 
     kernel_meta_t* m = hook_cubin_func_lookup(f);
@@ -1089,7 +1294,7 @@ CUresult HOOK_cuLaunchKernel(CUfunction f,
                                  __ATOMIC_RELAXED);
             // ★ 缓存命中也必须等 event: 本条 stream 可能【从未】等过此 event
             //   (另一线程/另一条流做的解密)。幂等且廉价 (已完成的 event 近乎零成本)。
-            wait_meta_events_on_stream(m, stream);
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, stream);
         }
         g_in_hook = 0;
     } else {
@@ -1099,7 +1304,23 @@ CUresult HOOK_cuLaunchKernel(CUfunction f,
         }
     }
 
-    return real_cuLaunchKernel(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra);
+    DEC_TRACE("driver-launch-app-real-before f=%p stream=%p", (void*)f,
+              (void*)stream);
+    _final_rc = real_cuLaunchKernel(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra);
+    DEC_TRACE("driver-launch-app-real-after f=%p rc=%d", (void*)f,
+              (int)_final_rc);
+    if (decrypt_trace_enabled() && real_cuStreamSynchronize) {
+        const char* sync_app = getenv("HOOK_SYNC_AFTER_APP_LAUNCH");
+        if (sync_app && sync_app[0] == '1') {
+            DEC_TRACE("driver-launch-app-sync-before f=%p stream=%p", (void*)f,
+                      (void*)stream);
+            CUresult app_sync_rc = real_cuStreamSynchronize(stream);
+            DEC_TRACE("driver-launch-app-sync-after f=%p rc=%d", (void*)f,
+                      (int)app_sync_rc);
+        }
+    }
+_uva_cleanup:
+    return finish_uva_launch(&uva_ctx, _final_rc);
 }
 
 CUresult HOOK_cuLaunchKernelEx(const void* config, CUfunction f,
@@ -1110,11 +1331,20 @@ CUresult HOOK_cuLaunchKernelEx(const void* config, CUfunction f,
         __atomic_fetch_add(&g_hook_stats.cubin_launch_internal, 1, __ATOMIC_RELAXED);
     else
         __atomic_fetch_add(&g_hook_stats.cubin_launch_app, 1, __ATOMIC_RELAXED);
+    // ★ C2.1/C2.2: UVA arg scanner + encrypt-swap
+    CUstream _uva_stream = NULL;
+    if (config) _uva_stream = ((const hook_CUlaunchConfig*)config)->hStream;
+    hook_uva_launch_ctx_t uva_ctx = {0};
+    if (hook_uva_pre_launch_scan((void*)f, params, (void*)_uva_stream, &uva_ctx)) {
+        return (CUresult)801;
+    }
+    CUresult _final_rc;
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
         || !real_cuLaunchKernelEx) {
-        return real_cuLaunchKernelEx
+        _final_rc = real_cuLaunchKernelEx
              ? real_cuLaunchKernelEx(config, f, params, extra)
              : (CUresult)-1;
+        goto _uva_cleanup;
     }
 
     kernel_meta_t* m = hook_cubin_func_lookup(f);
@@ -1150,13 +1380,15 @@ CUresult HOOK_cuLaunchKernelEx(const void* config, CUfunction f,
             CUstream cs = NULL;
             if (config)
                 cs = ((const hook_CUlaunchConfig*)config)->hStream;
-            wait_meta_events_on_stream(m, cs);
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, cs);
         }
         g_in_hook = 0;
     } else {
         __atomic_fetch_add(&g_hook_stats.cubin_launch_nometa, 1, __ATOMIC_RELAXED);
     }
-    return real_cuLaunchKernelEx(config, f, params, extra);
+    _final_rc = real_cuLaunchKernelEx(config, f, params, extra);
+_uva_cleanup:
+    return finish_uva_launch(&uva_ctx, _final_rc);
 }
 
 CUresult HOOK_cuLaunchCooperativeKernel(CUfunction f,
@@ -1193,7 +1425,7 @@ CUresult HOOK_cuLaunchCooperativeKernel(CUfunction f,
         } else {
             __atomic_fetch_add(&g_hook_stats.cubin_launch_hits_cached, 1,
                                  __ATOMIC_RELAXED);
-            wait_meta_events_on_stream(m, stream);   // ★ 缓存命中也等 event
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, stream);
         }
         g_in_hook = 0;
     } else {
@@ -1366,15 +1598,31 @@ CUresult HOOK_cuLaunchKernel_ptsz(CUfunction f,
     void** params, void** extra)
 {
     HOOK_API_HIT(HOOK_API_cuLaunchKernel);
+    DEC_TRACE("driver-launch-ptsz-enter f=%p stream=%p in_hook=%d", (void*)f,
+              (void*)stream, g_in_hook);
     if (g_in_hook)
         __atomic_fetch_add(&g_hook_stats.cubin_launch_internal, 1, __ATOMIC_RELAXED);
     else
         __atomic_fetch_add(&g_hook_stats.cubin_launch_app, 1, __ATOMIC_RELAXED);
+    // ★ C2.1/C2.2: UVA arg scanner + encrypt-swap
+    hook_uva_launch_ctx_t uva_ctx = {0};
+    DEC_TRACE("driver-launch-ptsz-uva-before f=%p in_hook=%d", (void*)f, g_in_hook);
+    if (hook_uva_pre_launch_scan((void*)f, params, (void*)stream, &uva_ctx)) {
+        return (CUresult)801;
+    }
+    DEC_TRACE("driver-launch-ptsz-uva-after f=%p swaps=%u", (void*)f,
+              (unsigned)uva_ctx.n_swaps);
+    CUresult _final_rc;
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
         || !real_cuLaunchKernel_ptsz) {
-        return real_cuLaunchKernel_ptsz
+        DEC_TRACE("driver-launch-ptsz-passthrough-before f=%p real=%p in_hook=%d",
+                  (void*)f, (void*)real_cuLaunchKernel_ptsz, g_in_hook);
+        _final_rc = real_cuLaunchKernel_ptsz
              ? real_cuLaunchKernel_ptsz(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra)
              : (CUresult)-1;
+        DEC_TRACE("driver-launch-ptsz-passthrough-after f=%p rc=%d", (void*)f,
+                  (int)_final_rc);
+        goto _uva_cleanup;
     }
 
     kernel_meta_t* m = hook_cubin_func_lookup(f);
@@ -1393,7 +1641,7 @@ CUresult HOOK_cuLaunchKernel_ptsz(CUfunction f,
             }
         } else {
             __atomic_fetch_add(&g_hook_stats.cubin_launch_hits_cached, 1, __ATOMIC_RELAXED);
-            wait_meta_events_on_stream(m, stream);   // ★ 缓存命中也等 event
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, stream);
         }
         g_in_hook = 0;
     } else {
@@ -1402,7 +1650,9 @@ CUresult HOOK_cuLaunchKernel_ptsz(CUfunction f,
             LOG_D("nometa cuLaunchKernel_ptsz f=%p stream=%p", f, stream);
         }
     }
-    return real_cuLaunchKernel_ptsz(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra);
+    _final_rc = real_cuLaunchKernel_ptsz(f, gx,gy,gz, bx,by,bz, shmem, stream, params, extra);
+_uva_cleanup:
+    return finish_uva_launch(&uva_ctx, _final_rc);
 }
 
 CUresult HOOK_cuLaunchKernelEx_ptsz(const void* config, CUfunction f,
@@ -1413,11 +1663,20 @@ CUresult HOOK_cuLaunchKernelEx_ptsz(const void* config, CUfunction f,
         __atomic_fetch_add(&g_hook_stats.cubin_launch_internal, 1, __ATOMIC_RELAXED);
     else
         __atomic_fetch_add(&g_hook_stats.cubin_launch_app, 1, __ATOMIC_RELAXED);
+    // ★ C2.1/C2.2: UVA arg scanner + encrypt-swap
+    CUstream _uva_stream = NULL;
+    if (config) _uva_stream = ((const hook_CUlaunchConfig*)config)->hStream;
+    hook_uva_launch_ctx_t uva_ctx = {0};
+    if (hook_uva_pre_launch_scan((void*)f, params, (void*)_uva_stream, &uva_ctx)) {
+        return (CUresult)801;
+    }
+    CUresult _final_rc;
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
         || !real_cuLaunchKernelEx_ptsz) {
-        return real_cuLaunchKernelEx_ptsz
+        _final_rc = real_cuLaunchKernelEx_ptsz
              ? real_cuLaunchKernelEx_ptsz(config, f, params, extra)
              : (CUresult)-1;
+        goto _uva_cleanup;
     }
 
     kernel_meta_t* m = hook_cubin_func_lookup(f);
@@ -1441,13 +1700,15 @@ CUresult HOOK_cuLaunchKernelEx_ptsz(const void* config, CUfunction f,
             CUstream cs = NULL;                        // ★ 缓存命中也等 event
             if (config)
                 cs = ((const hook_CUlaunchConfig*)config)->hStream;
-            wait_meta_events_on_stream(m, cs);
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, cs);
         }
         g_in_hook = 0;
     } else {
         __atomic_fetch_add(&g_hook_stats.cubin_launch_nometa, 1, __ATOMIC_RELAXED);
     }
-    return real_cuLaunchKernelEx_ptsz(config, f, params, extra);
+    _final_rc = real_cuLaunchKernelEx_ptsz(config, f, params, extra);
+_uva_cleanup:
+    return finish_uva_launch(&uva_ctx, _final_rc);
 }
 
 CUresult HOOK_cuLaunchCooperativeKernel_ptsz(CUfunction f,
@@ -1482,7 +1743,7 @@ CUresult HOOK_cuLaunchCooperativeKernel_ptsz(CUfunction f,
             }
         } else {
             __atomic_fetch_add(&g_hook_stats.cubin_launch_hits_cached, 1, __ATOMIC_RELAXED);
-            wait_meta_events_on_stream(m, stream);   // ★ 缓存命中也等 event
+            if (!g_decrypt_worker_enabled) wait_meta_events_on_stream(m, stream);
         }
         g_in_hook = 0;
     } else {
@@ -1544,10 +1805,16 @@ CUresult hook_cubin_launch_pre_resolve_module(void* module, const char* name,
 
 void hook_cubin_launch_register(void)
 {
+    {
+        const char* v = getenv("HOOK_CUBIN_DECRYPT_WORKER");
+        g_decrypt_worker_enabled = (v && v[0] == '1') ? 1 : 0;
+        LOG_I("decrypt_worker = %d (HOOK_CUBIN_DECRYPT_WORKER)",
+              g_decrypt_worker_enabled);
+    }
     // ★ 改法2 开关: HOOK_SYNC_AFTER_DECRYPT=0 关闭解密后同步 (默认开)
     {
         const char* v = getenv("HOOK_SYNC_AFTER_DECRYPT");
-        if (v && v[0] == '0') g_sync_after_decrypt = 0;
+        if (v) g_sync_after_decrypt = (v[0] == '1') ? 1 : 0;
         LOG_I("sync_after_decrypt = %d (HOOK_SYNC_AFTER_DECRYPT)", g_sync_after_decrypt);
     }
 
@@ -1596,6 +1863,8 @@ void hook_cubin_launch_register(void)
         hook_resolve_cuda_symbol("cuStreamGetCaptureInfo_ptsz");
     real_cuStreamSynchronize       = (cuStreamSynchronize_func)
         hook_resolve_cuda_symbol("cuStreamSynchronize");
+    real_cuCtxSetCurrent           = (cuCtxSetCurrent_func)
+        hook_resolve_cuda_symbol("cuCtxSetCurrent");
 
     // ★ 异步解密事件排序: 解析 cuEvent* / cuStreamWaitEvent.
     //   注: 用 base (非 _ptsz) 变体. done_evt record 在【专用解密流】(显式非默认流),
