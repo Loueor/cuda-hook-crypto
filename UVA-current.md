@@ -435,7 +435,7 @@ acquire 在 mutex 内做 best-fit FREE slot 查找、状态切换和 budget 预�
 配置为：
 
 - `HOOK_POOL_EXHAUST_POLICY=grow|fail`，默认 `grow`。`grow` 在 hard budget 内按并发度增加 slot；`fail` 允许冷 context 惰性创建第一个 slot，之后无可复用 slot 时立即 fail-closed，主要用于容量诊断。不提供 bounded-wait 模式。
-- `HOOK_POOL_SOFT_BUDGET_MB=256`、`HOOK_POOL_HARD_BUDGET_MB=1024`、`HOOK_POOL_MAX_CACHED_SINGLE_MB=128`。同一组数值分别约束每 context 的 host pool 和 device pool，不把 pinned RAM 与 VRAM 相加成一个资源域。
+- `HOOK_POOL_SOFT_BUDGET_MB=512`、`HOOK_POOL_HARD_BUDGET_MB=2048`、`HOOK_POOL_MAX_CACHED_SINGLE_MB=128`。同一组数值分别约束每 context 的 host pool 和 device pool，不把 pinned RAM 与 VRAM 相加成一个资源域。hard budget 是按需分配上限，不是启动预留；超过 128 MiB 的 slot 为 transient，完成后立即释放。
 
 release 后只在 allocated capacity 超过 soft budget 时裁剪 FREE slot，根据 `last_used_sequence` 优先回收最早归还者；没有闲置时间阈值、后台 timer 或定时线程。单 slot 超过 max-cached-single 时作为 transient，归还即释放。hard budget 约束 `allocated + allocation-in-progress reservation`；超限或真实 allocation 失败返回 CUDA OOM，不回退明文。无法证明 stream 已完成的错误路径将 slot 隔离为 IN_USE，宁可有界泄漏也不提前复用/释放可能仍被 GPU 使用的 memory。
 
@@ -632,3 +632,23 @@ dispatch 同时修复两项工程问题：注册表容量由 64 增至 128，避
 当前仍需保持边界表述：native-like Async 已覆盖本 Hook 当前保护的 linear/generic/PTDS/PTSZ/row-wise 2D/3D copy 入口及上述完成边界；CUDA Graph memcpy node、外部 descriptor 和 HOST-backed VMM direct access 不因此自动进入保护。任意 `cuCtxCreate` context 的密码 module/key 仍需独立的 per-context crypto resource manager，本轮没有把 primary-context 限制伪装成已解决。
 
 本轮最终开发产物为 `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/libhook_sm_89_cuda13_noreg_native_async_20260818.so`，大小 2,540,624 B，SHA-256 `89684be60312565db8b50345e810d0c9fdcf48f548085bbdf5efa47fe2f7f8f8`。`noreg-release` 中同名根产物/发布产物 hash 一致，ELF 不含 nvcc Runtime registration symbols。稳定库未覆盖，其 SHA-256 仍为 `17f4719e2b5a31b20e8ddd70791608160334bf8dbbabd630e85d8ce34d3b765b`。
+
+## 2026-08-18：多模型、双引擎与 CUDA Graph 长回归
+
+使用同一 native-like Async noreg 库，完成 `R1-Distill-Qwen-7B-AWQ`、`Llama-3.1-8B-AWQ` × vLLM 0.26.0、SGLang 0.5.16 × eager、CUDA Graph 的八组矩阵。每组执行 15 次顺序推理、1457-token 长 prompt/最多 256 new tokens，以及 4 并发请求。八组全部成功；每组 `native async submitted == completed`，failed、encrypt/decrypt/auth failure、plaintext fallback、context poison 和 quarantine 均为 0。
+
+Graph 证据不是只看配置：vLLM 完成 FULL/PIECEWISE capture，两个模型分别记录 797/801 次 `cuGraphLaunch`；SGLang decode 明确显示 `cuda graph: True`，两组均记录 793 次 `cuGraphLaunch`。各组 copy 数量、字节、pool 和 graph instantiate 详见同目录 `engine-matrix-native-async-20260818.md`。
+
+AWQ 模型出现约 1.09 GB 单次 HtoD，旧默认 1024 MiB pinned pool hard budget下 Hook 正确 fail-closed。后续已把程序默认 soft/hard 改为 512/2048 MiB，并在不设置任何 `HOOK_POOL_*` 环境变量时重跑完整八组矩阵；超大 transient slot 完成即释放。Llama-3 仍需将引擎 GPU memory fraction 从 0.78 降至 0.65，避免 KV cache 的真实显存 OOM；这是引擎显存配置，不是认证错误。
+
+额外无 Hook 对照证明 vLLM R1-Qwen Graph 相对 eager 的约 7 倍变慢在 baseline 同样存在；不是 Hook 引入。边界仍不变：本轮验证普通 graph capture/replay 与 Hook 共存，不表示 CUDA Graph memcpy node 已被保护。
+
+## 2026-08-18：修复 AWQ 超大 copy 的默认 pool 容量
+
+多模型矩阵暴露旧默认 `HOOK_POOL_HARD_BUDGET_MB=1024` 无法容纳 R1-Qwen AWQ 的 1,089,994,752 B 单次 HtoD；rounded pinned allocation 为 1,090,519,104 B。现在 host pinned pool 与 device staging pool 的默认 soft/hard 同步改为 512/2048 MiB，max-cached-single 保持 128 MiB。2 GiB 只是每 context、每资源域的按需并发上限，不会预分配；约 1.09 GB 的 slot 仍为 transient，并在 event/同步边界证明完成后立即 trim。
+
+容量拒绝日志现在包含 request、rounded allocation、allocated、reserved、hard 和 policy。显式强制 `HOOK_POOL_HARD_BUDGET_MB=1024` 的负向回归返回预期 OOM，日志为 `request=1089994752 rounded_alloc=1090519104 allocated=4160 reserved=0 hard=1073741824`，`plaintext_fallback=0`，证明环境覆盖和 fail-closed 仍有效。
+
+新默认下重新执行两模型 × vLLM/SGLang × eager/Graph 八组完整 workload，`command.txt` 无任何 `HOOK_POOL_*` 覆盖。八组均完成 15 次顺序、1457-token 长 prompt/最多 256 new tokens 和 4 并发；async submitted=completed、failed=0、pool exhausted=0、密码学失败/明文回退/poison/quarantine=0。每组 pinned pool `trims=2`，最大 peak 为 1,126,183,168 B，证明超大 staging 未长期缓存。
+
+独立回归同时通过：四种 64 MiB async completion boundary、Runtime PTDS/PTSZ/2D、4线程/4 stream/160 pending operation，以及 tag mismatch poison/fail-fast。发布产物和完整矩阵见 `build-manifest-pool-default-2g-20260818.txt` 与 `engine-matrix-native-async-20260818.md`。

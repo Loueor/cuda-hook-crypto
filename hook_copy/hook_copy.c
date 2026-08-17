@@ -330,8 +330,8 @@ struct pin_pool_ctx_s {
 
 static pthread_mutex_t g_pin_pool_lock = PTHREAD_MUTEX_INITIALIZER;
 static pin_pool_ctx_t* g_pin_pools = NULL;
-static size_t g_pool_soft_budget = 256u * 1024u * 1024u;
-static size_t g_pool_hard_budget = 1024u * 1024u * 1024u;
+static size_t g_pool_soft_budget = 512u * 1024u * 1024u;
+static size_t g_pool_hard_budget = 2048ull * 1024ull * 1024ull;
 static size_t g_pool_max_cached_single = 128u * 1024u * 1024u;
 static pool_exhaust_policy_t g_pool_exhaust_policy = POOL_EXHAUST_GROW;
 static int g_pin_pool_shutdown = 0;
@@ -582,11 +582,14 @@ static pin_slot_t* acquire_slot(size_t n)
         alloc_bytes > g_pool_hard_budget ||
         pool->allocated_bytes + pool->reserved_bytes >
             g_pool_hard_budget - alloc_bytes) {
+        size_t allocated = pool->allocated_bytes;
+        size_t reserved = pool->reserved_bytes;
         pthread_mutex_unlock(&g_pin_pool_lock);
         __atomic_fetch_add(&g_hook_stats.copy_pinned_pool_exhausted, 1,
                            __ATOMIC_RELAXED);
-        LOG_E("pinned pool exhausted context=%p request=%zu policy=%s",
-              current, n,
+        LOG_E("pinned pool exhausted context=%p request=%zu rounded_alloc=%zu allocated=%zu reserved=%zu hard=%zu policy=%s",
+              current, n, alloc_bytes, allocated, reserved,
+              g_pool_hard_budget,
               g_pool_exhaust_policy == POOL_EXHAUST_GROW ? "grow" : "fail");
         return NULL;
     }

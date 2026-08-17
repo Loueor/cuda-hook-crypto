@@ -399,3 +399,17 @@
 - `/tmp/async-concurrency.*`：4 线程/4 stream/160 pending operation 回归，可删除。
 - `/tmp/async-build*.log`、`/tmp/async-v*.{out,err}`、`/tmp/async-ptds.*`：迭代构建、Runtime legacy/PTDS/PTSZ 回归日志，可删除。
 - `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-observe/vllm-llama2-context-pool-encrypted-20260818-030958`：native-like Async 最终 vLLM 回归；含 provenance/address/backtrace，不含 payload dump，论文结论固化后可删除。
+
+# 2026-08-18 多模型/双引擎/CUDA Graph 回归
+
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix/`：可复用的 server/client harness；源码，无敏感 payload，保留。
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-results-20260818/`：两模型 × vLLM/SGLang × eager/Graph 的 15 次顺序、长 prompt、4 并发结果；保存合成 prompt 的模型输出前缀、server/hook 日志和 stats，不含 UVA 明文 dump。结论固化后可删除。
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-baseline-20260818/`：无 Hook 的 vLLM R1-Qwen eager/Graph 性能归因对照；不含敏感数据，结论固化后可删除。
+- `engine-matrix-native-async-20260818.md`：矩阵汇总与边界，保留。
+
+# 2026-08-18 默认 pool 2 GiB 修复
+
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-default-pool-20260818/`：移除全部 `HOOK_POOL_*` 覆盖后的两模型 × 双引擎 × eager/Graph 八组复验；不含 UVA 明文 dump，结论固化后可删除。
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-pool-negative-20260818/`：显式 hard=1024 MiB 的预期 fail-closed 负向测试；不含 payload dump，可删除。
+- `/tmp/pool-default-{stream,event,context,query,runtime,concurrency,poison}.{out,err}`：async completion、Runtime、并发和 tag mismatch 回归日志；不含保存的 payload，可删除。
+- `libhook_sm_89_cuda13_noreg_pool_default_2g_20260818.so`、`build-manifest-pool-default-2g-20260818.txt`：本轮版本化发布产物与构建清单，保留。

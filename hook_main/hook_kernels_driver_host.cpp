@@ -406,8 +406,8 @@ struct DeviceStagePool {
 static pthread_mutex_t g_device_pool_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_device_pool_once = PTHREAD_ONCE_INIT;
 static DeviceStagePool* g_device_pools = nullptr;
-static size_t g_device_pool_soft = 256ull * 1024ull * 1024ull;
-static size_t g_device_pool_hard = 1024ull * 1024ull * 1024ull;
+static size_t g_device_pool_soft = 512ull * 1024ull * 1024ull;
+static size_t g_device_pool_hard = 2048ull * 1024ull * 1024ull;
 static size_t g_device_pool_max_cached_single = 128ull * 1024ull * 1024ull;
 static bool g_device_pool_fail_policy = false;
 static thread_local CUresult g_device_pool_last_error = CUDA_SUCCESS;
@@ -501,8 +501,17 @@ static DeviceStageSlot* device_pool_acquire(size_t n)
         cap > g_device_pool_hard ||
         pool->allocated_bytes + pool->reserved_bytes >
             g_device_pool_hard - cap) {
+        size_t allocated = pool->allocated_bytes;
+        size_t reserved = pool->reserved_bytes;
         pthread_mutex_unlock(&g_device_pool_mutex);
         hook_copy_device_pool_stat(6, 0, 0);
+        fprintf(stderr,
+                "[DRV-NOREG] device staging pool exhausted context=%p "
+                "request=%zu rounded=%zu allocated=%zu reserved=%zu "
+                "hard=%zu policy=%s\n",
+                (void*)context, n, cap, allocated, reserved,
+                g_device_pool_hard,
+                g_device_pool_fail_policy ? "fail" : "grow");
         g_device_pool_last_error = CUDA_ERROR_OUT_OF_MEMORY;
         return nullptr;
     }

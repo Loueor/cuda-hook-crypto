@@ -1,0 +1,40 @@
+CUDA 13 noreg pinned/device pool default-capacity fix
+Date: 2026-08-18
+GPU arch: sm_89
+Build: make CUDA_HOME=/usr/local/cuda-13.0 GPU_ARCH=sm_89 noreg-release
+
+Published artifact:
+  /home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
+Versioned artifact:
+  /home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/libhook_sm_89_cuda13_noreg_pool_default_2g_20260818.so
+Size: 2540624 bytes
+SHA-256: 2432acbfe81460e07d9efeaba60be639b58363d91081ab845cf22eec1378dbf1
+
+Changes:
+  - host pinned pool default soft/hard: 256/1024 MiB -> 512/2048 MiB
+  - device staging pool default soft/hard: 256/1024 MiB -> 512/2048 MiB
+  - max_cached_single remains 128 MiB
+  - oversized slots remain transient and are freed after safe completion
+  - exhaustion diagnostics include request, rounded allocation, current
+    allocated/reserved bytes, hard limit and policy
+
+Validation:
+  - stream/event/context/query 64 MiB native-async probes: verified=1
+  - Runtime legacy/PTDS/PTSZ/2D probe: verified=1
+  - 4 threads x 4 streams, 160 operations: failures=0
+  - tag mismatch injection: first=999 second=999, poison/fail-fast=1
+  - explicit hard=1024 MiB negative test: expected ready failure, fallback=0
+  - no HOOK_POOL_* override matrix: two AWQ models x vLLM/SGLang x
+    eager/Graph; all 8 groups passed 15 sequential + long + 4 concurrent
+  - all successful groups: async submitted=completed, failed=0,
+    pool exhausted=0, crypto/auth failure=0, plaintext fallback=0,
+    poison/quarantine=0; large transient slots trimmed
+
+No CUDA Runtime registration symbols:
+  __cudaRegisterFunction absent
+  __cudaRegisterFatBinary absent
+  __cudaGetKernel absent
+
+Stable library was not overwritten:
+  /home/guanghui/LLM_test/cuda-hook-crypto-main/libhook_sm_89.so
+  SHA-256: 17f4719e2b5a31b20e8ddd70791608160334bf8dbbabd630e85d8ce34d3b765b

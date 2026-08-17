@@ -181,6 +181,10 @@ LD_PRELOAD=./libhook_sm_xx.so <用户程序>
 | `HOOK_LOG_MODULES` | 位掩码 | 全部 |  模块位 mask：`COMMON=0x01`、`COPY=0x02`、`CUBIN=0x04`、`ALL=0x07`。 |
 | `HOOK_LOG_FILE` | 字符串 | 每进程文件 |  `stderr` / `-` = 仅 stderr；`auto` = per-thread 文件；`<path>` = 指定文件；未设 = `./hook_<pid>.log`。 |
 | `HOOK_STATS_DIR` | 路径 | `./` |  SIGUSR1 触发的 stats dump 输出目录；空 = 当前工作目录。 |
+| `HOOK_POOL_SOFT_BUDGET_MB` | MiB | `512` | 每个 CUDA context 的 host pinned pool 与 device staging pool 软上限；完成释放时若超过此值，优先 trim 空闲 slot。 |
+| `HOOK_POOL_HARD_BUDGET_MB` | MiB | `2048` | 每个资源域的并发已分配+预留硬上限；不是启动时预分配。超过后 fail-closed。 |
+| `HOOK_POOL_MAX_CACHED_SINGLE_MB` | MiB | `128` | 大于此值的 slot 标为 transient，确认操作完成后立即释放，不长期缓存。 |
+| `HOOK_POOL_EXHAUST_POLICY` | `grow` / `fail` | `grow` | `grow` 在 hard budget 内按需增加 slot；`fail` 除冷启动首 slot 外不增长，用于容量诊断。 |
 
 #### Dispatch / dlsym 行为开关
 
