@@ -2,6 +2,11 @@
 
 > 文档导航：工作区入口见 `../DOCS.md`；UVA 当前设计见 `UVA-current.md`；`UVA-report.md` 保留历史实验过程。涉及 mapped pinned、Managed、VMM、shadow、write-back 时不要只依据历史报告的早期章节。
 
+> CUDA 13 noreg 开发版已覆盖 CUDA Graph 内的一维 linear PCIe memcpy node：安全的
+> root HtoD/leaf DtoH 进入 staging + authenticated-copy 路径，其余当前无法保持依赖
+> 语义的 PCIe Graph 形态 fail-closed。direct/capture replay、参数更新、双向认证失败及
+> vLLM/SGLang Graph 回归见 `graph-memcpy-protection-20260818.md`。
+
 ## 文件结构
 
 ```bash

@@ -61,6 +61,7 @@ HOOK_C_SRCS := \
     $(HOOK_MAIN_DIR)/hook_dbg.c \
     $(HOOK_MAIN_DIR)/hook_main.c \
     $(HOOK_COPY_DIR)/hook_copy.c \
+    $(HOOK_COPY_DIR)/hook_graph_copy.c \
     $(HOOK_CUBIN_DIR)/hook_cubin_parser.c \
     $(HOOK_CUBIN_DIR)/hook_fatbin_decompress.c \
     $(HOOK_CUBIN_DIR)/hook_cubin_jit.c \

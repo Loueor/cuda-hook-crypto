@@ -413,3 +413,18 @@
 - `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-pool-negative-20260818/`：显式 hard=1024 MiB 的预期 fail-closed 负向测试；不含 payload dump，可删除。
 - `/tmp/pool-default-{stream,event,context,query,runtime,concurrency,poison}.{out,err}`：async completion、Runtime、并发和 tag mismatch 回归日志；不含保存的 payload，可删除。
 - `libhook_sm_89_cuda13_noreg_pool_default_2g_20260818.so`、`build-manifest-pool-default-2g-20260818.txt`：本轮版本化发布产物与构建清单，保留。
+
+# 2026-08-18 CUDA Graph memcpy PCIe 保护
+
+- `/tmp/graph-copy-final-probes/`：direct/capture replay、HtoD/DtoH tag mismatch 和
+  fail-closed negative probe 日志；payload 只存在于 probe 进程内，日志不保存数据，可重建后删除。
+- `/tmp/graph_memcpy_probe*`、`/tmp/graph_capture_memcpy_probe*`、
+  `/tmp/graph_memcpy_fault_probe*`、`/tmp/graph_memcpy_negative_probe*`：可重建的 probe
+  源码/二进制，可删除。仓库内 `tools/graph_*probe.c` 是保留的复现源码。
+- `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/graph-copy-model-regression-20260818/`：
+  vLLM/SGLang Graph 模式模型回归；包含合成 prompt 输出、hook stats、地址/kernel 元数据，
+  不含 UVA payload `.bin`，结论固化后可删除。
+- `build-manifest-graph-copy-20260818.txt` 和
+  `graph-memcpy-protection-20260818.md`：最终构建/实验结论，保留。
+- 稳定库 `/home/guanghui/LLM_test/cuda-hook-crypto-main/libhook_sm_89.so` 未覆盖；
+  CUDA 13 host-stub/fatbin 冲突仍冻结。

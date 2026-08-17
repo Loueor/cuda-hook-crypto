@@ -29,6 +29,17 @@ extern "C" {
 // 因为 LD_PRELOAD 直接导出的符号需要 real_* 可用以便 passthrough)
 void hook_copy_register(void);
 
+// Internal entry points used by the CUDA Graph memcpy protector.  They submit
+// the same fail-closed, native-like asynchronous transactions as the public
+// Driver wrappers, but carry an explicit Graph provenance label.
+CUresult hook_copy_graph_htod_async(CUdeviceptr dst, const void* src,
+                                    size_t bytes, CUstream stream,
+                                    int per_thread);
+CUresult hook_copy_graph_dtoh_async(void* dst, CUdeviceptr src,
+                                    size_t bytes, CUstream stream,
+                                    int per_thread);
+CUresult hook_copy_graph_synchronize(CUstream stream, int per_thread);
+
 #ifdef __cplusplus
 }
 #endif

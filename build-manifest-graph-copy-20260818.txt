@@ -1,0 +1,14 @@
+artifact=/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
+sha256=b5718061c29477222ed4357b1f4a33e2f7752f65bbc627f399e3edbcf45d890d
+gpu_arch=sm_89
+cuda_home=/usr/local/cuda-13.0
+nvcc=/usr/local/cuda-13.0/bin/nvcc
+build_target=noreg-release
+cukex_probe_grid=1
+cukex_probe_block=1
+stable_library_overwritten=no
+graph_copy_policy=protect_supported_or_fail_closed
+supported_graph_pcie=root_linear_htod,leaf_linear_dtoh
+unsupported_fail_closed=middle_htod,nonleaf_dtoh,host_array,multidim,child_graph,device_launch,exec_update
+probe_dir=/tmp/graph-copy-final-probes
+model_result_dir=/home/guanghui/cuda13-migration/hook-observe-dev-20260804/graph-copy-model-regression-20260818

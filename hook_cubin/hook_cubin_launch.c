@@ -30,6 +30,7 @@
 #include "hook_common.h"
 #include "hook_dispatch.h"
 #include "hook_cubin_meta.h"
+#include "hook_graph_copy.h"
 #include "hook_cubin_launch.h"
 #include "hook_dbg.h"   // ★ DEBUG: dump+diff before decrypt
 #include "hook_cubin_patch.h"   // ★ patch 模式: DUMP 标签文字区分
@@ -1495,16 +1496,22 @@ CUresult HOOK_cuGraphInstantiate(CUgraphExec* exec, CUgraph graph,
                                   CUgraphNode* err_node, char* log, size_t log_size)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiate);
-    if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
+    if (g_hook_cfg.passthrough || g_in_hook ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
         || !real_cuGraphInstantiate) {
         return real_cuGraphInstantiate
              ? real_cuGraphInstantiate(exec, graph, err_node, log, log_size)
              : (CUresult)-1;
     }
+    hook_graph_copy_prepare_t* copy_prep = NULL;
+    CUresult prep_rc = hook_graph_copy_prepare(graph, 0, &copy_prep);
+    if (prep_rc != 0) return prep_rc;
     g_in_hook = 1;
     CUresult r = real_cuGraphInstantiate(exec, graph, err_node, log, log_size);
-    if (r == 0) graph_decrypt_all_kernels(graph);
     g_in_hook = 0;
+    r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
+    if (r != 0 && exec) *exec = NULL;
+    if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
     return r;
 }
 
@@ -1512,16 +1519,22 @@ CUresult HOOK_cuGraphInstantiateWithFlags(CUgraphExec* exec, CUgraph graph,
                                             uint64_t flags)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiateWithFlags);
-    if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
+    if (g_hook_cfg.passthrough || g_in_hook ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
         || !real_cuGraphInstantiateWithFlags) {
         return real_cuGraphInstantiateWithFlags
              ? real_cuGraphInstantiateWithFlags(exec, graph, flags)
              : (CUresult)-1;
     }
+    hook_graph_copy_prepare_t* copy_prep = NULL;
+    CUresult prep_rc = hook_graph_copy_prepare(graph, flags, &copy_prep);
+    if (prep_rc != 0) return prep_rc;
     g_in_hook = 1;
     CUresult r = real_cuGraphInstantiateWithFlags(exec, graph, flags);
-    if (r == 0) graph_decrypt_all_kernels(graph);
     g_in_hook = 0;
+    r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
+    if (r != 0 && exec) *exec = NULL;
+    if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
     return r;
 }
 
@@ -1529,16 +1542,24 @@ CUresult HOOK_cuGraphInstantiateWithParams(CUgraphExec* exec, CUgraph graph,
                                             void* params)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiateWithParams);
-    if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
+    if (g_hook_cfg.passthrough || g_in_hook ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
         || !real_cuGraphInstantiateWithParams) {
         return real_cuGraphInstantiateWithParams
              ? real_cuGraphInstantiateWithParams(exec, graph, params)
              : (CUresult)-1;
     }
+    uint64_t instantiate_flags = params ? *(const uint64_t*)params : 0;
+    hook_graph_copy_prepare_t* copy_prep = NULL;
+    CUresult prep_rc = hook_graph_copy_prepare(
+        graph, instantiate_flags, &copy_prep);
+    if (prep_rc != 0) return prep_rc;
     g_in_hook = 1;
     CUresult r = real_cuGraphInstantiateWithParams(exec, graph, params);
-    if (r == 0) graph_decrypt_all_kernels(graph);
     g_in_hook = 0;
+    r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
+    if (r != 0 && exec) *exec = NULL;
+    if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
     return r;
 }
 
@@ -1561,12 +1582,16 @@ CUresult HOOK_cuGraphInstantiateWithParams(CUgraphExec* exec, CUgraph graph,
 CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
 {
     HOOK_API_HIT(HOOK_API_cuGraphLaunch);
-    if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
+    if (g_hook_cfg.passthrough || g_in_hook ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
         || !real_cuGraphLaunch) {
         return real_cuGraphLaunch
              ? real_cuGraphLaunch(exec, stream)
              : (CUresult)-1;
     }
+
+    CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 0);
+    if (copy_rc != 0) return copy_rc;
 
     // 用一个静态原子计数区分"首次/后续"(仅用于日志降噪, 非精确 per-exec)。
     static uint64_t g_graph_launch_count = 0;
@@ -1582,7 +1607,8 @@ CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
               (unsigned long long)n, (void*)exec, (void*)stream);
     }
 
-    return real_cuGraphLaunch(exec, stream);
+    CUresult launch_rc = real_cuGraphLaunch(exec, stream);
+    return hook_graph_copy_after_launch(exec, stream, 0, launch_rc);
 }
 
 
@@ -1755,13 +1781,17 @@ CUresult HOOK_cuLaunchCooperativeKernel_ptsz(CUfunction f,
 CUresult HOOK_cuGraphLaunch_ptsz(CUgraphExec exec, CUstream stream)
 {
     HOOK_API_HIT(HOOK_API_cuGraphLaunch);
-    if (g_hook_cfg.passthrough || !g_hook_cfg.enable_cubin || g_in_hook
+    if (g_hook_cfg.passthrough || g_in_hook ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
         || !real_cuGraphLaunch_ptsz) {
         return real_cuGraphLaunch_ptsz
              ? real_cuGraphLaunch_ptsz(exec, stream)
              : (CUresult)-1;
     }
-    return real_cuGraphLaunch_ptsz(exec, stream);
+    CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 1);
+    if (copy_rc != 0) return copy_rc;
+    CUresult launch_rc = real_cuGraphLaunch_ptsz(exec, stream);
+    return hook_graph_copy_after_launch(exec, stream, 1, launch_rc);
 }
 
 

@@ -756,6 +756,20 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         (double)g_hook_stats.copy_dtoh_timing_cpu_decrypt_ns / 1.0e6,
         (double)g_hook_stats.copy_dtoh_timing_host_commit_ns / 1.0e6);
 
+    fprintf(out,
+        "  [GRAPH COPY]\n"
+        "    API observed        : add=%lu set=%lu\n"
+        "    protected           : exec=%lu launches=%lu HtoD=%lu DtoH=%lu\n"
+        "    fail-closed reject  : unsupported=%lu exec_update=%lu\n",
+        (unsigned long)g_hook_stats.graph_copy_add_seen,
+        (unsigned long)g_hook_stats.graph_copy_set_seen,
+        (unsigned long)g_hook_stats.graph_copy_protected_exec,
+        (unsigned long)g_hook_stats.graph_copy_launches,
+        (unsigned long)g_hook_stats.graph_copy_htod,
+        (unsigned long)g_hook_stats.graph_copy_dtoh,
+        (unsigned long)g_hook_stats.graph_copy_rejected,
+        (unsigned long)g_hook_stats.graph_copy_exec_updates_rejected);
+
     static const char* copy_bucket_names[4] = {
         "<=4KiB", "<=1MiB", "<=16MiB", ">16MiB"
     };

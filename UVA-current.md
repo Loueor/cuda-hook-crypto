@@ -1,6 +1,6 @@
 # UVA / Managed / VMM 当前设计与实验结论
 
-状态日期：2026-08-17
+状态日期：2026-08-18
 
 本文是 UVA 子系统的当前规范。`UVA-report.md` 是按时间累积的历史实验日志；两者冲突时，以本文和当前开发源码为准。
 
@@ -11,6 +11,64 @@
 - launch 集成：`hook_cubin/hook_cubin_launch.c`
 
 稳定 `.so` 尚未被当前 CUDA 13/UVA 开发构建覆盖。
+
+## 2026-08-18 CUDA Graph memcpy PCIe 保护
+
+CUDA Graph 的 memcpy node 会在 `cuGraphLaunch` 内部执行，普通 `cuMemcpy*`
+wrapper 不会在每次 replay 再被调用。当前开发副本新增
+`hook_copy/hook_graph_copy.c`，在 Graph instantiate 时遍历 memcpy node，并对可安全
+保持依赖语义的一维 linear HOST↔DEVICE 节点建立保护计划：
+
+```text
+root HtoD:
+  每次 cuGraphLaunch 前 protected HtoD(host → private device staging)
+  → HtoD 认证成功后才提交 Graph
+  → Graph 内原 HtoD 改为 DtoD(staging → application device dst)
+
+leaf DtoH:
+  Graph 内原 DtoH 改为 DtoD(application device src → private staging)
+  → Graph 后 protected DtoH(staging → host authentication staging)
+  → CPU 认证成功才提交 application dst
+```
+
+- stream capture 期间普通 Async copy 只捕获应用原 memcpy；不在 capture 时提前加密，
+  避免 replay 复用旧 ciphertext/nonce。实例化扫描统一处理 direct node 和 captured node。
+- 每次 replay 重新读取 host 源数据并派生新 nonce；`cuGraphExecMemcpyNodeSetParams`
+  会同步更新 host/device endpoint、大小和内部 staging。
+- HtoD tag mismatch 在 Graph 提交前返回 CUDA error；DtoH tag mismatch 在同步边界返回
+  error，且两种情况下应用 DtoH 目标均保持不变。无明文 fallback。
+- 为保证当前实现是 fail-closed coverage，而不是静默绕过：非 root HtoD、非 leaf DtoH、
+  host↔array、多维 PCIe copy、child-graph 内 PCIe copy、device-launch Graph、受保护
+  exec 的 `cuGraphExecUpdate` 目前返回 `CUDA_ERROR_NOT_SUPPORTED`。同一 protected exec
+  未完成时的并发 launch 返回 `CUDA_ERROR_NOT_READY`。
+- `[GRAPH COPY]` summary 独立统计 direct add/set、protected exec/launch、HtoD/DtoH 和
+  fail-closed reject。普通 Graph kernel/cubin 解密统计仍属于 `[CUBIN]`，两者不混淆。
+
+专用 probe：
+
+- direct `cuGraphAddMemcpyNode`：1 MiB，3 次修改源数据的 replay，以及一次
+  `cuGraphExecMemcpyNodeSetParams` 更新，全部逐字节一致；HtoD/DtoH 各 4 次。
+- stream capture：1 MiB，3 次修改源数据的 replay 全部一致；HtoD/DtoH 各 3 次。
+- HtoD/DtoH tag mismatch：分别在 launch/stream-sync 边界返回 999，应用目标保持哨兵值。
+- 依赖语义不能保持的 middle HtoD 和 protected `cuGraphExecUpdate` 均返回 801。
+
+真实 Graph 模式回归（R1-Distill-Qwen-7B-AWQ）：
+
+- vLLM：15 次顺序 + 长 prompt + 4 并发通过；119 次 Graph instantiate、797 次
+  Graph launch，Graph PCIe memcpy node 命中 0。
+- SGLang：同一 workload 通过；3 次 Graph instantiate、793 次 Graph launch，Graph
+  PCIe memcpy node 命中 0。
+- 两个引擎约 5.19 GiB HtoD 仍发生在 Graph 外，继续由普通 copy 加密链路保护；因此
+  模型回归证明新增逻辑与真实 Graph 共存，但 Graph memcpy 的正向密码学证据来自 probe。
+
+最终 noreg 构建：
+
+```text
+build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
+SHA-256: b5718061c29477222ed4357b1f4a33e2f7752f65bbc627f399e3edbcf45d890d
+```
+
+详细报告见 `graph-memcpy-protection-20260818.md`。
 
 ## 2026-08-17 PCIe fail-closed 加固
 

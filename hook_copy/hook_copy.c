@@ -21,6 +21,7 @@
 #include "hook_common.h"
 #include "hook_dispatch.h"
 #include "hook_copy.h"
+#include "hook_graph_copy.h"
 #include "hook_uva_observe.h"
 
 #include <dlfcn.h>
@@ -94,6 +95,7 @@ typedef CUresult (*cuMemcpy2D_func)(const void*);
 typedef CUresult (*cuMemcpy2DAsync_func)(const void*, CUstream);
 typedef CUresult (*cuMemcpy3D_func)(const void*);
 typedef CUresult (*cuMemcpy3DAsync_func)(const void*, CUstream);
+typedef CUresult (*cuStreamIsCapturing_func)(CUstream, CUstreamCaptureStatus*);
 
 // Local ABI-compatible copies of CUDA_MEMCPY2D_v2/CUDA_MEMCPY3D_v2.  This C
 // translation unit intentionally does not include cuda.h because hook_common.h
@@ -254,6 +256,17 @@ static cuMemcpy3D_func            real_cuMemcpy3D            = NULL;
 static cuMemcpy3D_func            real_cuMemcpy3D_ptds       = NULL;
 static cuMemcpy3DAsync_func       real_cuMemcpy3DAsync       = NULL;
 static cuMemcpy3DAsync_func       real_cuMemcpy3DAsync_ptsz  = NULL;
+static cuStreamIsCapturing_func  real_cuStreamIsCapturing   = NULL;
+static cuStreamIsCapturing_func  real_cuStreamIsCapturing_ptsz = NULL;
+
+static int copy_stream_is_capturing(CUstream stream, int per_thread)
+{
+    CUstreamCaptureStatus status = 0;
+    cuStreamIsCapturing_func fn = per_thread && real_cuStreamIsCapturing_ptsz
+                                ? real_cuStreamIsCapturing_ptsz
+                                : real_cuStreamIsCapturing;
+    return fn && fn(stream, &status) == 0 && status != 0;
+}
 
 
 // =============================================================================
@@ -1163,6 +1176,8 @@ CUresult HOOK_cuMemcpyHtoDAsync_v2     (CUdeviceptr, const void*, size_t, CUstre
 CUresult HOOK_cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr, const void*, size_t, CUstream);
 CUresult HOOK_cuMemcpyDtoHAsync_v2     (void*, CUdeviceptr, size_t, CUstream);
 CUresult HOOK_cuMemcpyDtoHAsync_v2_ptsz(void*, CUdeviceptr, size_t, CUstream);
+static CUresult HOOK_cuStreamSynchronize(CUstream);
+static CUresult HOOK_cuStreamSynchronize_ptsz(CUstream);
 CUresult HOOK_cuMemcpy                 (CUdeviceptr, CUdeviceptr, size_t);
 CUresult HOOK_cuMemcpy_ptds            (CUdeviceptr, CUdeviceptr, size_t);
 CUresult HOOK_cuMemcpyAsync            (CUdeviceptr, CUdeviceptr, size_t, CUstream);
@@ -1354,6 +1369,13 @@ static CUresult impl_HtoDAsync_v2(CUdeviceptr dst, const void* src, size_t n,
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_copy || g_in_hook)
         return real_fn(dst, src, n, stream);
 
+    // Capture the application's original memcpy node.  Encrypting during
+    // capture would freeze ciphertext and nonce across every graph replay.
+    if (copy_stream_is_capturing(stream, per_thread)) {
+        LOG_D("%s capture passthrough; protection deferred to instantiate", api);
+        return real_fn(dst, src, n, stream);
+    }
+
     __atomic_fetch_add(&g_hook_stats.copy_htod_count, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_hook_stats.copy_htod_bytes, (uint64_t)n, __ATOMIC_RELAXED);
 
@@ -1513,6 +1535,16 @@ CUresult HOOK_cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr d, const void* s, size_t n, 
                                  ? real_cuMemcpyHtoDAsync_v2_ptsz
                                  : real_cuMemcpyHtoDAsync_v2,
                              "cuMemcpyHtoDAsync_v2_ptsz", 1);
+}
+
+CUresult hook_copy_graph_htod_async(CUdeviceptr d, const void* s, size_t n,
+                                    CUstream st, int per_thread)
+{
+    return impl_HtoDAsync_v2(d, s, n, st,
+                             per_thread && real_cuMemcpyHtoDAsync_v2_ptsz
+                                 ? real_cuMemcpyHtoDAsync_v2_ptsz
+                                 : real_cuMemcpyHtoDAsync_v2,
+                             "cuGraphLaunch:HtoD", per_thread);
 }
 
 
@@ -1720,6 +1752,11 @@ static CUresult impl_DtoHAsync_v2(void* dst, CUdeviceptr src, size_t n,
     if (g_hook_cfg.passthrough || !g_hook_cfg.enable_copy || g_in_hook)
         return real_fn(dst, src, n, stream);
 
+    if (copy_stream_is_capturing(stream, per_thread)) {
+        LOG_D("%s capture passthrough; protection deferred to instantiate", api);
+        return real_fn(dst, src, n, stream);
+    }
+
     __atomic_fetch_add(&g_hook_stats.copy_dtoh_count, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_hook_stats.copy_dtoh_bytes, (uint64_t)n, __ATOMIC_RELAXED);
 
@@ -1904,6 +1941,22 @@ CUresult HOOK_cuMemcpyDtoHAsync_v2_ptsz(void* d, CUdeviceptr s, size_t n, CUstre
                                  ? real_cuMemcpyDtoHAsync_v2_ptsz
                                  : real_cuMemcpyDtoHAsync_v2,
                              "cuMemcpyDtoHAsync_v2_ptsz", 1);
+}
+
+CUresult hook_copy_graph_dtoh_async(void* d, CUdeviceptr s, size_t n,
+                                    CUstream st, int per_thread)
+{
+    return impl_DtoHAsync_v2(d, s, n, st,
+                             per_thread && real_cuMemcpyDtoHAsync_v2_ptsz
+                                 ? real_cuMemcpyDtoHAsync_v2_ptsz
+                                 : real_cuMemcpyDtoHAsync_v2,
+                             "cuGraphLaunch:DtoH", per_thread);
+}
+
+CUresult hook_copy_graph_synchronize(CUstream stream, int per_thread)
+{
+    return per_thread ? HOOK_cuStreamSynchronize_ptsz(stream)
+                      : HOOK_cuStreamSynchronize(stream);
 }
 
 
@@ -2621,6 +2674,8 @@ void hook_copy_register(void)
     real_cuMemcpy2DAsync    = (cuMemcpy2DAsync_func)    hook_resolve_cuda_symbol("cuMemcpy2DAsync_v2");
     real_cuMemcpy3D         = (cuMemcpy3D_func)         hook_resolve_cuda_symbol("cuMemcpy3D_v2");
     real_cuMemcpy3DAsync    = (cuMemcpy3DAsync_func)    hook_resolve_cuda_symbol("cuMemcpy3DAsync_v2");
+    real_cuStreamIsCapturing = (cuStreamIsCapturing_func)
+        hook_resolve_cuda_symbol("cuStreamIsCapturing");
 
     // ── 2. 必要符号检查 ──────────────────────────────────────
     int has_sync  = (real_cuMemcpyHtoD_v2 || real_cuMemcpyHtoD_v2_ptds) &&
@@ -2653,6 +2708,10 @@ void hook_copy_register(void)
           (void*)real_cuMemcpyAsync, (void*)real_cuMemcpyAsync_ptsz);
 
     // ── 3. 注册到 dispatch ───────────────────────────────────
+    // Resolve and register direct/captured CUDA Graph memcpy coverage before
+    // the ordinary dispatch early return.
+    hook_graph_copy_register();
+
     if (!g_hook_cfg.enable_copy) {
         LOG_I("HOOK_ENABLE_COPY=0 — dispatch registry not populated");
         return;

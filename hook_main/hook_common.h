@@ -69,6 +69,8 @@ typedef struct { char bytes[16]; } CUuuid;
 // stream / graph 常量
 #define CU_STREAM_CAPTURE_STATUS_NONE    0
 #define CU_GRAPH_NODE_TYPE_KERNEL        0
+#define CU_GRAPH_NODE_TYPE_MEMCPY        1
+#define CU_GRAPH_NODE_TYPE_CHILD_GRAPH   4
 #define CU_FUNC_ATTRIBUTE_BINARY_VERSION 6
 
 
@@ -277,6 +279,16 @@ typedef struct {
     uint64_t copy_dtoh_bucket_pcie_ns[4];
     uint64_t copy_dtoh_bucket_cpu_decrypt_ns[4];
     uint64_t copy_dtoh_bucket_host_commit_ns[4];
+
+    // CUDA Graph memcpy protection (PCIe host<->device nodes)
+    uint64_t graph_copy_add_seen;
+    uint64_t graph_copy_set_seen;
+    uint64_t graph_copy_protected_exec;
+    uint64_t graph_copy_launches;
+    uint64_t graph_copy_htod;
+    uint64_t graph_copy_dtoh;
+    uint64_t graph_copy_rejected;
+    uint64_t graph_copy_exec_updates_rejected;
 
     // CUBIN
     uint64_t cubin_modules_loaded;
