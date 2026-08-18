@@ -97,12 +97,20 @@ typedef struct hook_uva_swap_s {
     int     writeback_required; // UNKNOWN/RW=1; trusted enforce READ=0
 } hook_uva_swap_t;
 
+typedef struct hook_uva_param_restore_s {
+    void** slot;          // application-owned argument storage
+    void*  original;      // value observed before temporary substitution
+} hook_uva_param_restore_t;
+
 // C2.2 launch ctx (调用者 stack 上; 单次 launch 最多 8 个 UVA arg)
 #define HOOK_UVA_MAX_SWAPS 8
 typedef struct hook_uva_launch_ctx_s {
     int              n_swaps;
     hook_uva_swap_t  swaps[HOOK_UVA_MAX_SWAPS];
     void*            stream;    // 调用者 launch 用的 stream, cleanup 排队 free 用
+    hook_uva_param_restore_t* restores;
+    int              n_restores;
+    int              restore_capacity;
 } hook_uva_launch_ctx_t;
 
 int  hook_uva_pre_launch_scan(void* f, void** kernel_params,

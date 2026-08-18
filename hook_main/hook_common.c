@@ -389,18 +389,59 @@ void* hook_resolve_cuda_symbol(const char* sym)
 
 #define GCM_CHUNK_BYTES  (1ULL << 30)   // 1 GB
 
+typedef struct hook_cpu_gcm_tls_s {
+    EVP_CIPHER_CTX* encrypt;
+    EVP_CIPHER_CTX* decrypt;
+} hook_cpu_gcm_tls_t;
+
+static pthread_key_t g_cpu_gcm_tls_key;
+static pthread_once_t g_cpu_gcm_tls_once = PTHREAD_ONCE_INIT;
+static int g_cpu_gcm_tls_ready;
+
+static void cpu_gcm_tls_destroy(void* opaque)
+{
+    hook_cpu_gcm_tls_t* tls = (hook_cpu_gcm_tls_t*)opaque;
+    if (!tls) return;
+    EVP_CIPHER_CTX_free(tls->encrypt);
+    EVP_CIPHER_CTX_free(tls->decrypt);
+    free(tls);
+}
+
+static void cpu_gcm_tls_init(void)
+{
+    g_cpu_gcm_tls_ready =
+        (pthread_key_create(&g_cpu_gcm_tls_key, cpu_gcm_tls_destroy) == 0);
+}
+
+static EVP_CIPHER_CTX* cpu_gcm_tls_ctx(bool encrypt)
+{
+    pthread_once(&g_cpu_gcm_tls_once, cpu_gcm_tls_init);
+    if (!g_cpu_gcm_tls_ready) return NULL;
+    hook_cpu_gcm_tls_t* tls = pthread_getspecific(g_cpu_gcm_tls_key);
+    if (!tls) {
+        tls = calloc(1, sizeof(*tls));
+        if (!tls || pthread_setspecific(g_cpu_gcm_tls_key, tls) != 0) {
+            free(tls);
+            return NULL;
+        }
+    }
+    EVP_CIPHER_CTX** selected = encrypt ? &tls->encrypt : &tls->decrypt;
+    if (!*selected) *selected = EVP_CIPHER_CTX_new();
+    if (*selected && !EVP_CIPHER_CTX_reset(*selected)) return NULL;
+    return *selected;
+}
+
 bool hook_cpu_aes_gcm_encrypt_to(const uint8_t* src, uint8_t* dst, uint64_t len,
                                   const uint8_t* key, const uint8_t* nonce,
                                   uint8_t tag_out[16])
 {
     if ((!src || !dst) && len) return false;
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX* ctx = cpu_gcm_tls_ctx(true);
     if (!ctx) return false;
 
     if (!EVP_EncryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
         !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) ||
         !EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce)) {
-        EVP_CIPHER_CTX_free(ctx);
         return false;
     }
 
@@ -410,7 +451,6 @@ bool hook_cpu_aes_gcm_encrypt_to(const uint8_t* src, uint8_t* dst, uint64_t len,
         int outl = 0;
         if (!EVP_EncryptUpdate(ctx, dst + off, &outl,
                                src + off, (int)cs)) {
-            EVP_CIPHER_CTX_free(ctx);
             return false;
         }
         off += (uint64_t)outl;
@@ -420,7 +460,6 @@ bool hook_cpu_aes_gcm_encrypt_to(const uint8_t* src, uint8_t* dst, uint64_t len,
     int finl = 0;
     bool ok = EVP_EncryptFinal_ex(ctx, fbuf, &finl) &&
               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag_out);
-    EVP_CIPHER_CTX_free(ctx);
     return ok;
 }
 
@@ -435,13 +474,12 @@ int hook_cpu_aes_gcm_decrypt(uint8_t* data, uint64_t len,
                               const uint8_t* key, const uint8_t* nonce,
                               const uint8_t tag[16])
 {
-    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX* ctx = cpu_gcm_tls_ctx(false);
     if (!ctx) return -1;
 
     if (!EVP_DecryptInit_ex(ctx, EVP_aes_128_gcm(), NULL, NULL, NULL) ||
         !EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) ||
         !EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce)) {
-        EVP_CIPHER_CTX_free(ctx);
         return -1;
     }
 
@@ -451,7 +489,6 @@ int hook_cpu_aes_gcm_decrypt(uint8_t* data, uint64_t len,
         int outl = 0;
         if (!EVP_DecryptUpdate(ctx, data + off, &outl,
                                 data + off, (int)cs)) {
-            EVP_CIPHER_CTX_free(ctx);
             return -1;
         }
         off += (uint64_t)outl;
@@ -461,7 +498,6 @@ int hook_cpu_aes_gcm_decrypt(uint8_t* data, uint64_t len,
     uint8_t fbuf[16];
     int finl = 0;
     int rc = EVP_DecryptFinal_ex(ctx, fbuf, &finl);
-    EVP_CIPHER_CTX_free(ctx);
     return (rc > 0) ? 1 : 0;
 }
 
@@ -704,7 +740,8 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         "    pinned staging pool : acquires=%lu reuses=%lu grows=%lu releases=%lu trims=%lu exhausted=%lu peak=%lu bytes/%lu slots\n"
         "    device staging pool : acquires=%lu reuses=%lu grows=%lu releases=%lu trims=%lu exhausted=%lu peak=%lu bytes/%lu slots\n"
         "    HtoD timing (ms)    : samples=%lu init=%.3f host_stage=%.3f cpu_encrypt=%.3f pcie_copy=%.3f gpu_decrypt_auth=%.3f\n"
-        "    DtoH timing (ms)    : samples=%lu init=%.3f gpu_stage=%.3f gpu_encrypt_auth=%.3f host_pool=%.3f pcie_copy=%.3f cpu_decrypt_auth=%.3f host_commit=%.3f\n",
+        "    HtoD pipeline       : calls=%lu bytes=%lu total_ms=%.3f cpu_encrypt_ms=%.3f wait_ms=%.3f\n"
+        "    DtoH timing (ms)    : samples=%lu init=%.3f gpu_stage=%.3f gpu_encrypt_auth=%.3f host_pool=%.3f pcie_copy=%.3f cpu_decrypt_auth=%.3f host_copy=%.3f host_scrub=%.3f host_commit=%.3f\n",
         (unsigned long)g_hook_stats.copy_htod_count, buf_htod,
         (unsigned long)g_hook_stats.copy_dtoh_count, buf_dtoh,
         (unsigned long)g_hook_stats.copy_passthrough_count,
@@ -747,6 +784,11 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         (double)g_hook_stats.copy_timing_cpu_encrypt_ns / 1.0e6,
         (double)g_hook_stats.copy_timing_htod_ns / 1.0e6,
         (double)g_hook_stats.copy_timing_gpu_decrypt_ns / 1.0e6,
+        (unsigned long)g_hook_stats.copy_htod_pipeline_calls,
+        (unsigned long)g_hook_stats.copy_htod_pipeline_bytes,
+        (double)g_hook_stats.copy_htod_pipeline_total_ns / 1.0e6,
+        (double)g_hook_stats.copy_htod_pipeline_cpu_encrypt_ns / 1.0e6,
+        (double)g_hook_stats.copy_htod_pipeline_wait_ns / 1.0e6,
         (unsigned long)g_hook_stats.copy_dtoh_timing_samples,
         (double)g_hook_stats.copy_dtoh_timing_init_ns / 1.0e6,
         (double)g_hook_stats.copy_dtoh_timing_gpu_stage_ns / 1.0e6,
@@ -754,6 +796,8 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         (double)g_hook_stats.copy_dtoh_timing_host_pool_ns / 1.0e6,
         (double)g_hook_stats.copy_dtoh_timing_pcie_ns / 1.0e6,
         (double)g_hook_stats.copy_dtoh_timing_cpu_decrypt_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_host_copy_ns / 1.0e6,
+        (double)g_hook_stats.copy_dtoh_timing_host_scrub_ns / 1.0e6,
         (double)g_hook_stats.copy_dtoh_timing_host_commit_ns / 1.0e6);
 
     fprintf(out,
@@ -808,13 +852,15 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         uint64_t dn = g_hook_stats.copy_dtoh_bucket_samples[b];
         if (dn) {
             fprintf(out,
-                "      DtoH bucket %-7s n=%lu avg_ms: gpu_stage=%.6f gpu_encrypt_auth=%.6f host_pool=%.6f pcie=%.6f cpu_decrypt_auth=%.6f host_commit=%.6f\n",
+                "      DtoH bucket %-7s n=%lu avg_ms: gpu_stage=%.6f gpu_encrypt_auth=%.6f host_pool=%.6f pcie=%.6f cpu_decrypt_auth=%.6f host_copy=%.6f host_scrub=%.6f host_commit=%.6f\n",
                 copy_bucket_names[b], (unsigned long)dn,
                 (double)g_hook_stats.copy_dtoh_bucket_gpu_stage_ns[b] / 1.0e6 / dn,
                 (double)g_hook_stats.copy_dtoh_bucket_gpu_encrypt_ns[b] / 1.0e6 / dn,
                 (double)g_hook_stats.copy_dtoh_bucket_host_pool_ns[b] / 1.0e6 / dn,
                 (double)g_hook_stats.copy_dtoh_bucket_pcie_ns[b] / 1.0e6 / dn,
                 (double)g_hook_stats.copy_dtoh_bucket_cpu_decrypt_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_host_copy_ns[b] / 1.0e6 / dn,
+                (double)g_hook_stats.copy_dtoh_bucket_host_scrub_ns[b] / 1.0e6 / dn,
                 (double)g_hook_stats.copy_dtoh_bucket_host_commit_ns[b] / 1.0e6 / dn);
         }
     }

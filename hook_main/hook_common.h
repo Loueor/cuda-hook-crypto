@@ -259,6 +259,11 @@ typedef struct {
     uint64_t copy_timing_cpu_encrypt_ns;
     uint64_t copy_timing_htod_ns;
     uint64_t copy_timing_gpu_decrypt_ns;
+    uint64_t copy_htod_pipeline_calls;
+    uint64_t copy_htod_pipeline_bytes;
+    uint64_t copy_htod_pipeline_total_ns;
+    uint64_t copy_htod_pipeline_cpu_encrypt_ns;
+    uint64_t copy_htod_pipeline_wait_ns;
     uint64_t copy_dtoh_timing_samples;
     uint64_t copy_dtoh_timing_init_ns;
     uint64_t copy_dtoh_timing_gpu_stage_ns;
@@ -267,6 +272,8 @@ typedef struct {
     uint64_t copy_dtoh_timing_pcie_ns;
     uint64_t copy_dtoh_timing_cpu_decrypt_ns;
     uint64_t copy_dtoh_timing_host_commit_ns;
+    uint64_t copy_dtoh_timing_host_copy_ns;
+    uint64_t copy_dtoh_timing_host_scrub_ns;
     uint64_t copy_htod_bucket_samples[4];
     uint64_t copy_htod_bucket_host_stage_ns[4];
     uint64_t copy_htod_bucket_cpu_encrypt_ns[4];
@@ -279,6 +286,8 @@ typedef struct {
     uint64_t copy_dtoh_bucket_pcie_ns[4];
     uint64_t copy_dtoh_bucket_cpu_decrypt_ns[4];
     uint64_t copy_dtoh_bucket_host_commit_ns[4];
+    uint64_t copy_dtoh_bucket_host_copy_ns[4];
+    uint64_t copy_dtoh_bucket_host_scrub_ns[4];
 
     // CUDA Graph memcpy protection (PCIe host<->device nodes)
     uint64_t graph_copy_add_seen;

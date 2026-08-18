@@ -76,18 +76,23 @@ RTX 4080 SUPER 16 GiB, Driver 595.84, 64 MiB payload, median of three rounds:
 
 | Path | No Hook | Hook / Off | Hook / AES-GCM | Protected slowdown |
 | --- | ---: | ---: | ---: | ---: |
-| `cuMemcpyHtoD` | 22.331 GiB/s | 22.334 GiB/s | 3.782 GiB/s | 5.91× |
-| `cuMemcpyDtoH` | 24.475 GiB/s | 24.473 GiB/s | 2.707 GiB/s | 9.04× |
+| `cuMemcpyHtoD`* | 22.331 GiB/s | 22.334 GiB/s | 4.808 GiB/s | 4.64× |
+| `cuMemcpyDtoH` | 24.475 GiB/s | 24.473 GiB/s | 3.230 GiB/s | 7.58× |
 | HtoD async, batch 4 | 22.348 GiB/s | 22.349 GiB/s | 4.719 GiB/s | 4.74× |
 | Graph memcpy HtoD | 22.346 GiB/s | 22.349 GiB/s | 3.732 GiB/s | 5.99× |
 | Graph memcpy DtoH | 24.498 GiB/s | 24.494 GiB/s | 2.556 GiB/s | 9.58× |
 | Graph direct mapped-UVA RW | 16.049 GiB/s | 16.077 GiB/s | 1.598 GiB/s | 10.04× |
 | Direct-launch mapped-UVA RW | 16.063 GiB/s | 16.042 GiB/s | 1.356 GiB/s | 11.85× |
 
+\* The optimized 64 MiB HtoD result uses the experimental two-slot chunk pipeline
+(`HOOK_HTOD_PIPELINE=1`). It remains opt-in until AEAD metadata AAD binds copy identity,
+chunk offset/length, and destination. The DtoH optimization is enabled by default and
+defers private staging scrub until pool eviction or context teardown.
+
 Key observations:
 
 - Payload size materially changes effective throughput. HtoD protection rises from
-  0.030 GiB/s at 4 KiB to 3.782 GiB/s at 64 MiB as fixed launch/authentication costs
+  0.030 GiB/s at 4 KiB to 4.808 GiB/s at 64 MiB as fixed launch/authentication costs
   are amortized; native HtoD plateaus near 22.3 GiB/s from 16 MiB onward.
 - The bottleneck also changes with size. At 4 KiB, GPU authentication/decryption is
   79% of profiled HtoD stage time; at 64 MiB, CPU AES-GCM is 48%, GPU authentication/
@@ -100,8 +105,8 @@ Key observations:
   not symbol dispatch.
 - Protected HtoD batch-4 reaches 4.719 GiB/s, about 24.5% above protected serial
   HtoD, showing useful overlap potential.
-- Current 2D/3D protection creates one AEAD transaction per row/slice. Small pitched
-  transfers therefore pay excessive fixed cost and need contiguous-layout coalescing.
+- Contiguous 2D/3D layouts are coalesced into one AEAD transaction; pitched layouts
+  retain a protected per-row fallback.
 - All valid benchmark cases passed correctness verification; cryptographic failure
   counters and `plaintext_fallback` remained zero.
 

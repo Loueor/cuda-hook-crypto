@@ -147,3 +147,53 @@ commit，再评估更深的跨阶段流水化。
 
 第二项属于安全/正确性缺陷，不只是性能问题，应优先修复并增加“复用同一个 kernelParams
 storage 连续 launch”回归。
+
+## 8. 2026-08-19 优化回归
+
+本节是上述首轮数据之后的实现更新；旧表保留为优化前基线。
+
+完成的修改：
+
+- 普通 mapped-UVA launch 在真实 `cuLaunchKernel*` 返回后、write-back 之前恢复应用
+  `kernelParams` 原值；同一参数槽连续 50 次复用均保持原 alias，输出累计修改正确。
+- 连续 2D/3D layout 合并为一个 AEAD transaction；有 pitch/gap 的 layout 仍逐 row
+  fail-closed 保护，不把 padding 误当 payload。
+- CPU AES-GCM 的 `EVP_CIPHER_CTX` 改为 per-thread 复用，并在线程退出时释放。
+- DtoH 将 `host commit` 拆为 `host_copy` 和 `host_scrub`。64 MiB 的优化前实测分别为
+  4.186 ms 与 3.629 ms。成功路径不再立即清零私有 slot；slot 标记为含敏感明文，并在
+  trim、context teardown 或进程退出、归还 CUDA allocator 前整块清零。错误路径仍立即清零。
+- 增加两 slot、8 MiB/chunk 的同步 HtoD pipeline。每块使用 fresh nonce，CPU 加密下一块时
+  GPU 复制/认证当前块；slot 必须在 completion event 后才能复用。
+
+优化前与优化后（均为三轮 median、`verified=1`）：
+
+| API | 大小 | 优化前 | 优化后 | 变化 |
+| --- | ---: | ---: | ---: | ---: |
+| `cuMemcpyHtoD` | 16 MiB | 2.969 GiB/s | 3.402 GiB/s | +14.6% |
+| `cuMemcpyHtoD` | 64 MiB | 3.782 GiB/s | 4.808 GiB/s | +27.1% |
+| `cuMemcpyDtoH` | 16 MiB | 3.131 GiB/s | 3.338 GiB/s | +6.6% |
+| `cuMemcpyDtoH` | 64 MiB | 2.710 GiB/s | 3.230 GiB/s | +19.2% |
+| `cuMemcpy2D` HtoD（连续） | 64 MiB | 3.760 GiB/s | 4.748 GiB/s | +26.3% |
+| `cuMemcpy3D` HtoD（连续） | 64 MiB | 3.758 GiB/s | 4.755 GiB/s | +26.5% |
+
+优化后 64 MiB DtoH 分项为：GPU encrypt/auth 5.790 ms、PCIe 2.562 ms、CPU
+decrypt/auth 6.847 ms、host copy 4.233 ms、立即 scrub 约 0.000011 ms。删除的是成功路径
+重复清零，不是认证、应用提交或释放前的安全擦除。
+
+HtoD pipeline 当前是显式实验开关：
+
+```bash
+export HOOK_HTOD_PIPELINE=1
+export HOOK_HTOD_PIPELINE_CHUNK_MIB=8
+export HOOK_HTOD_PIPELINE_THRESHOLD_MIB=16
+```
+
+默认关闭。原因是当前 AEAD record 尚未用 AAD 绑定 copy ID、chunk offset/length 和目标地址；
+虽然独立 tag 能检测块内篡改，强主动攻击者对完整 `(ciphertext, nonce, tag)` 块的重排尚未被
+元数据认证排除。先补 metadata AAD/anti-replay，再评估默认启用。故障注入已验证 pipeline
+tag mismatch 返回 999、`auth_failed=1`、`plaintext_fallback=0`。
+
+真实 vLLM 0.26 / Llama-2-7b 回归完成 8 prompt；678 次 HtoD 共 12.55 GiB、764 个 native
+async transaction 全部 completed，密码学失败、fallback、poison、quarantine 均为 0。该负载
+的大块权重 copy 使用 Async 路径，所以同步 HtoD pipeline 命中为 0；它验证了 EVP 复用、
+延迟 scrub 和其他公共 pool 修改没有破坏真实推理。

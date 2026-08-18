@@ -153,6 +153,9 @@ enum {
 
 static int g_copy_timing = 0;
 static int g_copy_timing_verbose = 0;
+static int g_htod_pipeline = 0;
+static size_t g_htod_pipeline_chunk = 8u * 1024u * 1024u;
+static size_t g_htod_pipeline_threshold = 16u * 1024u * 1024u;
 static int g_copy_test_inject_auth_fail_once = 0;
 static int g_copy_test_auth_fail_injected = 0;
 static int g_copy_test_inject_dtoh_auth_fail_once = 0;
@@ -299,6 +302,7 @@ typedef struct pin_slot_s {
     uint64_t last_used_sequence;
     int in_use;
     int transient;
+    int contains_plaintext;
     pin_pool_ctx_t* owner;
     struct pin_slot_s* next;
     uint8_t tag[16];
@@ -696,6 +700,8 @@ static void release_slot(pin_slot_t* slot)
         released = NULL;
         pthread_mutex_unlock(&g_pin_pool_lock);
         if (!victim) break;
+        if (victim->contains_plaintext && victim->buf)
+            memset(victim->buf, 0, victim->cap);
         CUresult rc = real_cuMemFreeHost(victim->buf);
         if (rc != 0)
             LOG_E("pinned pool trim cuMemFreeHost failed rc=%d cap=%zu",
@@ -734,6 +740,8 @@ static void destroy_all_pin_pools(void)
                 LOG_E("pinned pool shutdown found active slot context=%p generation=%lu; leaking safely",
                       pools->context, (unsigned long)slot->generation);
             } else {
+                if (slot->contains_plaintext && slot->buf)
+                    memset(slot->buf, 0, slot->cap);
                 if (slot->buf && real_cuMemFreeHost)
                     real_cuMemFreeHost(slot->buf);
                 free(slot);
@@ -764,6 +772,8 @@ static void destroy_pin_pool_context(CUcontext context)
     pin_slot_t* slot = pool->slots;
     while (slot) {
         pin_slot_t* next = slot->next;
+        if (slot->contains_plaintext && slot->buf)
+            memset(slot->buf, 0, slot->cap);
         if (slot->buf && real_cuMemFreeHost)
             (void)real_cuMemFreeHost(slot->buf);
         free(slot);
@@ -907,11 +917,12 @@ static void copy_pending_host_callback(void* opaque)
                                 __ATOMIC_ACQ_REL) == 0) {
             tag[0] ^= 0x40u;
         }
+        op->host_slot->contains_plaintext = 1;
         ok = cipher && nonce && tag &&
              hook_cpu_aes_gcm_decrypt(cipher, (uint64_t)op->bytes,
                                        op->key, nonce, tag) == 1;
         if (ok && op->app_dst) memcpy(op->app_dst, cipher, op->bytes);
-        if (cipher) memset(cipher, 0, op->bytes);
+        if (!ok && cipher) memset(cipher, 0, op->bytes);
     }
     __atomic_store_n(&op->auth_ok, ok ? 1 : 0, __ATOMIC_RELEASE);
     __atomic_store_n(&op->callback_done, 1, __ATOMIC_RELEASE);
@@ -1185,6 +1196,149 @@ static CUresult copy_fail(const char* stage, uint64_t* counter, CUresult rc)
     return cuda_rc;
 }
 
+/* Two-slot synchronous HtoD pipeline.  Each chunk is an independent AEAD
+ * record with a fresh nonce.  While CUDA copies/authenticates chunk N, the
+ * calling CPU encrypts chunk N+1 into the other pinned slot.  A slot is not
+ * reused until its completion event proves that DMA, authentication and the
+ * status copy have all completed. */
+static CUresult copy_htod_pipeline(CUdeviceptr dst, const uint8_t* src,
+                                   size_t n, CUstream stream,
+                                   const uint8_t* key, const char* api)
+{
+    enum { PIPE_SLOTS = 2 };
+    pin_slot_t* slots[PIPE_SLOTS] = {0};
+    CUevent events[PIPE_SLOTS] = {0};
+    int submitted[PIPE_SLOTS] = {0};
+    int stream_drained = 1;
+    CUresult rc = 0;
+    uint64_t pipeline_start = g_copy_timing ? copy_now_ns() : 0;
+    uint64_t cpu_encrypt_ns = 0;
+    uint64_t wait_ns = 0;
+
+    __atomic_fetch_add(&g_hook_stats.copy_htod_pipeline_calls, 1,
+                       __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_hook_stats.copy_htod_pipeline_bytes, (uint64_t)n,
+                       __ATOMIC_RELAXED);
+
+    if (!real_cuMemcpyHtoDAsync_v2 || !real_cuEventCreate ||
+        !raw_cuEventRecord || !raw_cuEventSynchronize ||
+        !raw_cuEventDestroy || !raw_cuStreamSynchronize)
+        return (CUresult)COPY_CUDA_ERROR_NOT_SUPPORTED;
+
+    size_t chunk_cap = n < g_htod_pipeline_chunk ? n : g_htod_pipeline_chunk;
+    for (int i = 0; i < PIPE_SLOTS; ++i) {
+        slots[i] = acquire_slot(chunk_cap);
+        if (!slots[i]) {
+            rc = (CUresult)COPY_CUDA_ERROR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+        rc = real_cuEventCreate(&events[i], COPY_CUDA_EVENT_DISABLE_TIMING);
+        if (rc != 0) goto cleanup;
+    }
+
+    for (size_t off = 0, record = 0; off < n; ++record) {
+        int idx = (int)(record % PIPE_SLOTS);
+        if (submitted[idx]) {
+            uint64_t wait_start = g_copy_timing ? copy_now_ns() : 0;
+            rc = raw_cuEventSynchronize(events[idx]);
+            if (wait_start) wait_ns += copy_now_ns() - wait_start;
+            if (rc != 0) {
+                stream_drained = 0;
+                goto cleanup;
+            }
+            if (*pin_slot_status(slots[idx]) != 1u) {
+                rc = (CUresult)COPY_CUDA_ERROR_UNKNOWN;
+                __atomic_fetch_add(&g_hook_stats.copy_auth_failed, 1,
+                                   __ATOMIC_RELAXED);
+                copy_context_poison(api, "pipeline_gcm_authentication", rc,
+                                    stream, n, slots[idx], NULL);
+                goto cleanup;
+            }
+            submitted[idx] = 0;
+        }
+
+        size_t bytes = n - off;
+        if (bytes > chunk_cap) bytes = chunk_cap;
+        uint8_t* nonce = pin_slot_nonce(slots[idx]);
+        uint8_t* tag = pin_slot_tag(slots[idx]);
+        uint8_t* status = pin_slot_status(slots[idx]);
+        hook_derive_nonce(nonce, NONCE_PREFIX);
+        memset(status, 0, 16);
+        uint64_t cpu_start = g_copy_timing ? copy_now_ns() : 0;
+        if (!hook_cpu_aes_gcm_encrypt_to(src + off,
+                                          (uint8_t*)slots[idx]->buf,
+                                          (uint64_t)bytes, key, nonce, tag)) {
+            rc = (CUresult)COPY_CUDA_ERROR_UNKNOWN;
+            __atomic_fetch_add(&g_hook_stats.copy_encrypt_failed, 1,
+                               __ATOMIC_RELAXED);
+            goto cleanup;
+        }
+        if (cpu_start) cpu_encrypt_ns += copy_now_ns() - cpu_start;
+        copy_test_maybe_corrupt_tag(tag);
+
+        stream_drained = 0;
+        rc = real_cuMemcpyHtoDAsync_v2(
+            (CUdeviceptr)((uintptr_t)dst + off), slots[idx]->buf, bytes,
+            stream);
+        if (rc != 0) goto cleanup;
+        int dec_rc = hook_gpu_gcm_decrypt_stream(
+            (void*)((uintptr_t)dst + off), (uint64_t)bytes, nonce, tag,
+            status, stream, NULL, 0);
+        if (dec_rc != 0) {
+            rc = copy_normalize_error((CUresult)dec_rc);
+            __atomic_fetch_add(&g_hook_stats.copy_decrypt_failed, 1,
+                               __ATOMIC_RELAXED);
+            goto cleanup;
+        }
+        rc = raw_cuEventRecord(events[idx], stream);
+        if (rc != 0) goto cleanup;
+        submitted[idx] = 1;
+        off += bytes;
+    }
+
+    uint64_t wait_start = g_copy_timing ? copy_now_ns() : 0;
+    rc = raw_cuStreamSynchronize(stream);
+    if (wait_start) wait_ns += copy_now_ns() - wait_start;
+    if (rc != 0) goto cleanup;
+    stream_drained = 1;
+    for (int i = 0; i < PIPE_SLOTS; ++i) {
+        if (submitted[i] && *pin_slot_status(slots[i]) != 1u) {
+            rc = (CUresult)COPY_CUDA_ERROR_UNKNOWN;
+            __atomic_fetch_add(&g_hook_stats.copy_auth_failed, 1,
+                               __ATOMIC_RELAXED);
+            copy_context_poison(api, "pipeline_gcm_authentication", rc,
+                                stream, n, slots[i], NULL);
+            break;
+        }
+    }
+
+cleanup:
+    if (!stream_drained) {
+        CUresult drain_rc = raw_cuStreamSynchronize(stream);
+        stream_drained = drain_rc == 0;
+        if (rc == 0) rc = drain_rc;
+    }
+    for (int i = 0; i < PIPE_SLOTS; ++i) {
+        if (events[i] && stream_drained) (void)raw_cuEventDestroy(events[i]);
+        if (!slots[i]) continue;
+        if (rc != 0) memset(slots[i]->buf, 0, slots[i]->cap);
+        if (stream_drained) release_slot(slots[i]);
+        else quarantine_host_slot(slots[i]);
+    }
+    if (rc != 0 && !stream_drained)
+        copy_context_poison(api, "pipeline_stream_drain", rc, stream, n,
+                            NULL, NULL);
+    if (pipeline_start) {
+        __atomic_fetch_add(&g_hook_stats.copy_htod_pipeline_total_ns,
+                           copy_now_ns() - pipeline_start, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_hook_stats.copy_htod_pipeline_cpu_encrypt_ns,
+                           cpu_encrypt_ns, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_hook_stats.copy_htod_pipeline_wait_ns,
+                           wait_ns, __ATOMIC_RELAXED);
+    }
+    return rc;
+}
+
 
 // =============================================================================
 // 方向检测 (1=HtoD, 2=DtoH, 3=DtoD, 4=HtoH, 0=未知)
@@ -1277,7 +1431,10 @@ static CUresult impl_HtoD_v2(CUdeviceptr dst, const void* src, size_t n,
     hook_derive_nonce(nonce, NONCE_PREFIX);
     uint64_t timing_start = 0;
     int timing_bucket = copy_size_bucket(n);
-    if (g_copy_timing) {
+    int use_pipeline = g_htod_pipeline &&
+                       n >= g_htod_pipeline_threshold &&
+                       g_htod_pipeline_chunk > 0;
+    if (g_copy_timing && !use_pipeline) {
         __atomic_fetch_add(&g_hook_stats.copy_timing_samples, 1,
                            __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_hook_stats.copy_htod_bucket_samples[timing_bucket],
@@ -1288,6 +1445,18 @@ static CUresult impl_HtoD_v2(CUdeviceptr dst, const void* src, size_t n,
     uint64_t timing_init = copy_timing_add(
         &g_hook_stats.copy_timing_init_ns, timing_start);
     const uint8_t* key = hook_get_key();
+
+    if (use_pipeline) {
+        CUresult pipeline_rc = copy_htod_pipeline(
+            dst, (const uint8_t*)src, n, crypto_stream, key, api);
+        if (pipeline_rc == 0) {
+            uva_obs_note_copy_ex(api, "HtoD", (uintptr_t)src,
+                                 (uintptr_t)dst, n, crypto_stream, 0, 1,
+                                 "authenticated_chunk_pipeline");
+        }
+        g_in_hook = 0;
+        return pipeline_rc;
+    }
 
     timing_start = g_copy_timing ? copy_now_ns() : 0;
     pin_slot_t* host_slot = acquire_slot(n);
@@ -1736,6 +1905,7 @@ static CUresult impl_DtoH_v2(void* dst, CUdeviceptr src, size_t n,
     }
 
     timing_start = g_copy_timing ? copy_now_ns() : 0;
+    host_slot->contains_plaintext = 1;
     int ok = hook_cpu_aes_gcm_decrypt((uint8_t*)cipher_tmp, (uint64_t)n,
                                       key, nonce, tag);
     if (ok != 1) {
@@ -1756,9 +1926,20 @@ static CUresult impl_DtoH_v2(void* dst, CUdeviceptr src, size_t n,
                     timing_bucket, timing_cpu_decrypt);
     timing_start = g_copy_timing ? copy_now_ns() : 0;
     memcpy(dst, cipher_tmp, n);
-    memset(cipher_tmp, 0, n);
-    uint64_t timing_host_commit = copy_timing_add(
-        &g_hook_stats.copy_dtoh_timing_host_commit_ns, timing_start);
+    uint64_t timing_host_copy = copy_timing_add(
+        &g_hook_stats.copy_dtoh_timing_host_copy_ns, timing_start);
+    copy_bucket_add(g_hook_stats.copy_dtoh_bucket_host_copy_ns,
+                    timing_bucket, timing_host_copy);
+    timing_start = g_copy_timing ? copy_now_ns() : 0;
+    /* The hidden slot remains private to the pool.  Defer its full scrub until
+     * eviction/context teardown; the next decrypt overwrites the used range. */
+    uint64_t timing_host_scrub = copy_timing_add(
+        &g_hook_stats.copy_dtoh_timing_host_scrub_ns, timing_start);
+    copy_bucket_add(g_hook_stats.copy_dtoh_bucket_host_scrub_ns,
+                    timing_bucket, timing_host_scrub);
+    uint64_t timing_host_commit = timing_host_copy + timing_host_scrub;
+    __atomic_fetch_add(&g_hook_stats.copy_dtoh_timing_host_commit_ns,
+                       timing_host_commit, __ATOMIC_RELAXED);
     copy_bucket_add(g_hook_stats.copy_dtoh_bucket_host_commit_ns,
                     timing_bucket, timing_host_commit);
     if (g_copy_timing_verbose) {
@@ -1766,13 +1947,16 @@ static CUresult impl_DtoH_v2(void* dst, CUdeviceptr src, size_t n,
                 "[COPY-TIMING] direction=DtoH bytes=%zu init_ms=%.6f "
                 "gpu_stage_ms=%.6f gpu_encrypt_auth_ms=%.6f "
                 "host_pool_ms=%.6f pcie_copy_ms=%.6f "
-                "cpu_decrypt_auth_ms=%.6f host_commit_ms=%.6f\n",
+                "cpu_decrypt_auth_ms=%.6f host_copy_ms=%.6f "
+                "host_scrub_ms=%.6f host_commit_ms=%.6f\n",
                 n, (double)timing_init / 1.0e6,
                 (double)timing_gpu_stage / 1.0e6,
                 (double)timing_gpu_encrypt / 1.0e6,
                 (double)timing_host_pool / 1.0e6,
                 (double)timing_pcie / 1.0e6,
                 (double)timing_cpu_decrypt / 1.0e6,
+                (double)timing_host_copy / 1.0e6,
+                (double)timing_host_scrub / 1.0e6,
                 (double)timing_host_commit / 1.0e6);
     }
     release_slot(host_slot);
@@ -2167,6 +2351,13 @@ static int copy_offset_3d(size_t x, size_t y, size_t z, size_t pitch,
     return 1;
 }
 
+static int copy_size_mul(size_t a, size_t b, size_t* out)
+{
+    if (!out || (a && b > SIZE_MAX / a)) return 0;
+    *out = a * b;
+    return 1;
+}
+
 static CUresult impl_Memcpy2D(const copy_memcpy2d_t* p, CUstream stream,
                               int async, int per_thread,
                               cuMemcpy2D_func real_sync,
@@ -2199,6 +2390,45 @@ static CUresult impl_Memcpy2D(const copy_memcpy2d_t* p, CUstream stream,
         return async ? real_async(p, stream) : real_sync(p);
 
     CUstream crypto_stream = per_thread ? (CUstream)(uintptr_t)2 : NULL;
+    if (p->srcPitch == p->WidthInBytes &&
+        p->dstPitch == p->WidthInBytes) {
+        size_t src_off = 0, dst_off = 0, total = 0;
+        if (!copy_offset_2d(p->srcXInBytes, p->srcY, p->srcPitch,
+                            p->WidthInBytes, &src_off) ||
+            !copy_offset_2d(p->dstXInBytes, p->dstY, p->dstPitch,
+                            p->WidthInBytes, &dst_off) ||
+            !copy_size_mul(p->WidthInBytes, p->Height, &total))
+            return copy_fail("cuMemcpy2D contiguous range validation", NULL,
+                             COPY_CUDA_ERROR_INVALID_VALUE);
+        if (h2d) {
+            const uint8_t* src = (const uint8_t*)p->srcHost + src_off;
+            CUdeviceptr dst = (CUdeviceptr)((uintptr_t)p->dstDevice + dst_off);
+            return async
+                ? impl_HtoDAsync_v2(dst, src, total, stream,
+                                    per_thread && real_cuMemcpyHtoDAsync_v2_ptsz
+                                        ? real_cuMemcpyHtoDAsync_v2_ptsz
+                                        : real_cuMemcpyHtoDAsync_v2,
+                                    api, per_thread)
+                : impl_HtoD_v2(dst, src, total,
+                               per_thread && real_cuMemcpyHtoD_v2_ptds
+                                   ? real_cuMemcpyHtoD_v2_ptds
+                                   : real_cuMemcpyHtoD_v2,
+                               api, crypto_stream);
+        }
+        CUdeviceptr src = (CUdeviceptr)((uintptr_t)p->srcDevice + src_off);
+        uint8_t* dst = (uint8_t*)p->dstHost + dst_off;
+        return async
+            ? impl_DtoHAsync_v2(dst, src, total, stream,
+                                per_thread && real_cuMemcpyDtoHAsync_v2_ptsz
+                                    ? real_cuMemcpyDtoHAsync_v2_ptsz
+                                    : real_cuMemcpyDtoHAsync_v2,
+                                api, per_thread)
+            : impl_DtoH_v2(dst, src, total,
+                           per_thread && real_cuMemcpyDtoH_v2_ptds
+                               ? real_cuMemcpyDtoH_v2_ptds
+                               : real_cuMemcpyDtoH_v2,
+                           api, crypto_stream);
+    }
     for (size_t row = 0; row < p->Height; ++row) {
         size_t src_off = 0, dst_off = 0;
         if (!copy_offset_2d(p->srcXInBytes, p->srcY + row, p->srcPitch,
@@ -2279,6 +2509,49 @@ static CUresult impl_Memcpy3D(const copy_memcpy3d_t* p, CUstream stream,
     size_t src_slice_h = p->srcHeight ? p->srcHeight : p->Height;
     size_t dst_slice_h = p->dstHeight ? p->dstHeight : p->Height;
     CUstream crypto_stream = per_thread ? (CUstream)(uintptr_t)2 : NULL;
+    if (p->srcXInBytes == 0 && p->srcY == 0 &&
+        p->dstXInBytes == 0 && p->dstY == 0 &&
+        p->srcPitch == p->WidthInBytes &&
+        p->dstPitch == p->WidthInBytes &&
+        src_slice_h == p->Height && dst_slice_h == p->Height) {
+        size_t plane = 0, total = 0, src_off = 0, dst_off = 0;
+        if (!copy_size_mul(p->WidthInBytes, p->Height, &plane) ||
+            !copy_size_mul(plane, p->Depth, &total) ||
+            !copy_offset_3d(0, 0, p->srcZ, p->srcPitch, src_slice_h,
+                            p->WidthInBytes, &src_off) ||
+            !copy_offset_3d(0, 0, p->dstZ, p->dstPitch, dst_slice_h,
+                            p->WidthInBytes, &dst_off))
+            return copy_fail("cuMemcpy3D contiguous range validation", NULL,
+                             COPY_CUDA_ERROR_INVALID_VALUE);
+        if (h2d) {
+            const uint8_t* src = (const uint8_t*)p->srcHost + src_off;
+            CUdeviceptr dst = (CUdeviceptr)((uintptr_t)p->dstDevice + dst_off);
+            return async
+                ? impl_HtoDAsync_v2(dst, src, total, stream,
+                                    per_thread && real_cuMemcpyHtoDAsync_v2_ptsz
+                                        ? real_cuMemcpyHtoDAsync_v2_ptsz
+                                        : real_cuMemcpyHtoDAsync_v2,
+                                    api, per_thread)
+                : impl_HtoD_v2(dst, src, total,
+                               per_thread && real_cuMemcpyHtoD_v2_ptds
+                                   ? real_cuMemcpyHtoD_v2_ptds
+                                   : real_cuMemcpyHtoD_v2,
+                               api, crypto_stream);
+        }
+        CUdeviceptr src = (CUdeviceptr)((uintptr_t)p->srcDevice + src_off);
+        uint8_t* dst = (uint8_t*)p->dstHost + dst_off;
+        return async
+            ? impl_DtoHAsync_v2(dst, src, total, stream,
+                                per_thread && real_cuMemcpyDtoHAsync_v2_ptsz
+                                    ? real_cuMemcpyDtoHAsync_v2_ptsz
+                                    : real_cuMemcpyDtoHAsync_v2,
+                                api, per_thread)
+            : impl_DtoH_v2(dst, src, total,
+                           per_thread && real_cuMemcpyDtoH_v2_ptds
+                               ? real_cuMemcpyDtoH_v2_ptds
+                               : real_cuMemcpyDtoH_v2,
+                           api, crypto_stream);
+    }
     for (size_t z = 0; z < p->Depth; ++z) {
         for (size_t y = 0; y < p->Height; ++y) {
             size_t src_off = 0, dst_off = 0;
@@ -2732,6 +3005,24 @@ void hook_copy_register(void)
     g_copy_timing_verbose = timing_verbose_env && timing_verbose_env[0] == '1';
     if (g_copy_timing)
         LOG_I("copy stage timing enabled (HOOK_COPY_TIMING=1)");
+    const char* pipeline_env = getenv("HOOK_HTOD_PIPELINE");
+    g_htod_pipeline = pipeline_env && pipeline_env[0] == '1';
+    const char* pipeline_chunk_env = getenv("HOOK_HTOD_PIPELINE_CHUNK_MIB");
+    if (pipeline_chunk_env && pipeline_chunk_env[0]) {
+        unsigned long long mib = strtoull(pipeline_chunk_env, NULL, 10);
+        if (mib && mib <= SIZE_MAX / (1024u * 1024u))
+            g_htod_pipeline_chunk = (size_t)mib * 1024u * 1024u;
+    }
+    const char* pipeline_threshold_env =
+        getenv("HOOK_HTOD_PIPELINE_THRESHOLD_MIB");
+    if (pipeline_threshold_env && pipeline_threshold_env[0]) {
+        unsigned long long mib = strtoull(pipeline_threshold_env, NULL, 10);
+        if (mib && mib <= SIZE_MAX / (1024u * 1024u))
+            g_htod_pipeline_threshold = (size_t)mib * 1024u * 1024u;
+    }
+    LOG_I("HtoD two-slot pipeline=%d chunk=%zu threshold=%zu",
+          g_htod_pipeline, g_htod_pipeline_chunk,
+          g_htod_pipeline_threshold);
     const char* inject_auth = getenv("HOOK_COPY_TEST_INJECT_AUTH_FAIL_ONCE");
     g_copy_test_inject_auth_fail_once = inject_auth && inject_auth[0] == '1';
     if (g_copy_test_inject_auth_fail_once)
@@ -2991,7 +3282,8 @@ void hook_copy_register(void)
                         real_cuStreamQuery && real_cuLaunchHostFunc &&
                         real_cuEventRecord && real_cuEventQuery;
     LOG_W("[COPY-PROTECTION-STATUS] linear HtoD/DtoH base+PTDS/PTSZ=%s "
-          "2D/3D host<->linear-device=row-protected host<->array=fail-closed "
+          "2D/3D host<->linear-device=contiguous-coalesced/row-fallback "
+          "host<->array=fail-closed "
           "fail_closed=%d",
           protected_now ? "PROTECTED" : "NOT-PROTECTED",
           g_hook_cfg.copy_fail_closed);

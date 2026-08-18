@@ -830,3 +830,21 @@ crypto module/key/stream/pool；multi-allocation/offset/multi-stream/异常销�
 存在参数恢复缺陷：pre-launch 将应用 `kernelParams[i]` 原地替换为 temp，post-launch 没有恢复
 原 alias；复用同一参数存储时后续 launch 可能绕过保护。另有 `HOOK_PASSTHROUGH=1` 与
 `HOOK_UVA_ENCRYPT=1` 优先级不一致问题。这两项尚未在本轮性能测试中修改，必须先修复并回归。
+
+# 2026-08-19 mapped 参数恢复与 copy 热路径优化
+
+普通 launch 的 mapped-UVA 参数恢复缺陷已修复。launch context 现在记录每个被替换参数槽及其
+原值；真实 launch 返回后先按逆序恢复应用 `kernelParams`，再进行同步 write-back。扫描或
+swap 中途失败时也释放 restore 记录。专用 probe 使用同一参数存储连续 launch 50 次，不在
+应用侧重写 alias，结果 `alias_stable=1`，50 次 kernel 修改全部写回。
+
+copy 路径新增：连续 2D/3D coalescing、per-thread OpenSSL EVP context 复用、DtoH host copy/
+scrub 分项计时与私有 staging 的 eviction-time secure scrub，以及可选 two-slot HtoD chunk
+pipeline。完整性能与安全开关说明见 `api-throughput-20260819.md` 第 8 节。pipeline 在 metadata
+AAD/anti-replay 完成前默认关闭；HOST-backed VMM direct PCIe shadow 仍未因此获得保护。
+
+最新验证构建：`build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so`，SHA-256
+`ce612860def380db662b6c1de2df8a335ab09a9ffc0cd1474e317b9b0097eb06`。Git 工作树因嵌入
+cubin 构建批次不同，当前 artifact SHA 为
+`96c41f300e51956dc285e546c40c9de04d4793ea5c74d5af7eab2bce0f931786`；两边均为 clean
+build，C/C++ 源码一致。

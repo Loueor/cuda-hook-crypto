@@ -1,6 +1,6 @@
 # CUDA Hook / UVA / Graph 当前转接入口
 
-最后核对：2026-08-19 03:20 CST
+最后核对：2026-08-19 04:20 CST
 
 > 本文件是新对话的唯一入口，不替代详细设计文档。新代理必须先完整读完本文件，再按下述
 > 顺序读取权威原文；不得只根据本文件的摘要直接修改代码。
@@ -209,7 +209,40 @@ graph-uva-async-context-multiexec-20260819.md
 优化。2D/3D 当前按 row/slice 生成独立 AEAD，小记录 slowdown 可达 454--586x，也应做连续
 layout coalescing。
 
-## 10. 冻结事项
+## 10. 2026-08-19 copy 优化与参数恢复
+
+普通 mapped-UVA launch 参数替换现已记录 `slot + original`，真实 launch 返回后先恢复应用
+参数，再做 write-back。专用 probe 复用同一参数存储连续 50 次，得到
+`PARAM_RESTORE verified=1 iterations=50 alias_stable=1`。
+
+copy 热路径已完成：
+
+- 连续 2D/3D row/slice 合并为一个 AEAD transaction，非连续 pitch 保持逐 row fallback；
+- CPU AES-GCM 使用 per-thread `EVP_CIPHER_CTX`，线程退出析构；
+- DtoH `host_commit` 拆为 copy/scrub；成功时私有 staging 延迟到 trim/context/process
+  teardown 前整块清零，失败仍立即清零；
+- 同步 HtoD 实现可选 two-slot、8 MiB/chunk pipeline；16/64 MiB 阈值可配置。
+
+64 MiB 三轮 median：HtoD 3.782→4.808 GiB/s（+27.1%，pipeline 开）；DtoH
+2.710→3.230 GiB/s（+19.2%）；所有 case `verified=1`。连续 2D/3D 已实际命中单一 64 MiB
+transaction。pipeline tag mismatch 返回 999，auth failure=1，plaintext fallback=0。
+
+pipeline 目前默认关闭，需 `HOOK_HTOD_PIPELINE=1` 显式启用。当前 AEAD 尚未以 AAD 绑定
+copy ID、chunk offset/length、destination，不能把实验性吞吐优化误称为已覆盖块重排/replay。
+下一安全任务是 metadata AAD/anti-replay，完成后再决定是否默认开启。
+
+真实 vLLM 0.26 + Llama-2-7b 8 prompt 回归通过：678 HtoD/12.55 GiB，native async
+submitted=completed=764，crypto failure/fallback/poison/quarantine=0。该负载是 Async copy，
+同步 pipeline 命中 0，验证的是公共 EVP/pool/scrub 修改没有破坏推理。
+
+权威开发树当前构建 SHA-256 为
+`ce612860def380db662b6c1de2df8a335ab09a9ffc0cd1474e317b9b0097eb06`；Git 工作树因嵌入
+cubin 构建批次不同，artifact SHA 为
+`96c41f300e51956dc285e546c40c9de04d4793ea5c74d5af7eab2bce0f931786`。两边均完成 clean
+build，C/C++ 源码一致；nvcc 生成的嵌入 cubin 批次不同，因此 ELF SHA 不同。
+详细数据见 `api-throughput-20260819.md` 第 8 节。
+
+## 11. 冻结事项
 
 CUDA 13 原生停滞问题暂时冻结。当前结论是 Hook 自身 nvcc host stub/fatbin 注册链与应用
 共用 `libcudart.so.13` 注册状态发生冲突。noreg 使用嵌入 cubin + Driver API 规避该链。
@@ -218,7 +251,7 @@ CUDA 13 原生停滞问题暂时冻结。当前结论是 Hook 自身 nvcc host s
 开发构建。`CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1` 是当前回归配置；不要把它与 production
 auto 配置的完整性覆盖和性能直接等同。
 
-## 11. GitHub README 与性能图
+## 12. GitHub README 与性能图
 
 项目首页已重构为标准 `README.md`：先给出项目定位、保护模型、三档性能结果、快速构建、
 覆盖矩阵和已知限制，再导航到专题文档。原 542 行详细说明保留为
@@ -236,7 +269,7 @@ sum。新增 `results/api-stage-timing-20260819.csv` 保存 51--52 样本/大小
 `api-throughput-64mib.svg` 保留为 23 类 API 的次级横向图。stage profile 与端到端吞吐是
 两个独立 run，不能用 stage sum 替代 API latency。
 
-## 12. 本文件维护规则
+## 13. 本文件维护规则
 
 任何代理完成以下任一事项后，必须在结束当前任务前更新本文件：
 

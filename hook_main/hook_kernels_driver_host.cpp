@@ -958,8 +958,13 @@ static int native_graph_prepare_one(
     CUgraphNode gate_node = (CUgraphNode)gate;
     {
         Guard guard;
+#if CUDA_VERSION >= 13000
+        rc = cuGraphAddNode(&conditional_node, plan->top, &gate_node,
+                            nullptr, 1, &conditional_params);
+#else
         rc = cuGraphAddNode(&conditional_node, plan->top, &gate_node,
                             1, &conditional_params);
+#endif
     }
     if (rc != CUDA_SUCCESS || !conditional_params.conditional.phGraph_out) {
         native_plan_free(plan);

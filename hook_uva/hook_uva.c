@@ -877,6 +877,43 @@ int hook_uva_encrypt_enabled(void)
     return g_uva_encrypt_on != 0;
 }
 
+static int uva_record_param_restore(hook_uva_launch_ctx_t* ctx,
+                                    void** slot, void* original)
+{
+    if (!ctx || !slot) return -1;
+    if (ctx->n_restores == ctx->restore_capacity) {
+        int next = ctx->restore_capacity ? ctx->restore_capacity * 2 : 8;
+        if (next < ctx->restore_capacity || next > g_uva_max_params)
+            next = g_uva_max_params;
+        if (next <= ctx->restore_capacity) return -1;
+        hook_uva_param_restore_t* grown =
+            (hook_uva_param_restore_t*)realloc(
+                ctx->restores, (size_t)next * sizeof(*grown));
+        if (!grown) return -1;
+        ctx->restores = grown;
+        ctx->restore_capacity = next;
+    }
+    ctx->restores[ctx->n_restores].slot = slot;
+    ctx->restores[ctx->n_restores].original = original;
+    ctx->n_restores++;
+    return 0;
+}
+
+static void uva_restore_launch_params(hook_uva_launch_ctx_t* ctx)
+{
+    if (!ctx) return;
+    /* Restore in reverse order so repeated storage locations still recover
+     * the value that existed before the first substitution. */
+    for (int i = ctx->n_restores - 1; i >= 0; --i) {
+        hook_uva_param_restore_t* r = &ctx->restores[i];
+        if (r->slot) *r->slot = r->original;
+    }
+    free(ctx->restores);
+    ctx->restores = NULL;
+    ctx->n_restores = 0;
+    ctx->restore_capacity = 0;
+}
+
 int hook_uva_pointer_param_layout(void* function,
                                   uint16_t* pointer_indices,
                                   int* pointer_count,
@@ -906,7 +943,13 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
     if ((!real_cuFuncGetParamInfo_uva && !real_cuKernelGetParamInfo_uva) ||
         !real_cuPointerGetAttribute_uva) return 0;
 
-    if (ctx) { ctx->n_swaps = 0; ctx->stream = stream; }
+    if (ctx) {
+        ctx->n_swaps = 0;
+        ctx->stream = stream;
+        ctx->restores = NULL;
+        ctx->n_restores = 0;
+        ctx->restore_capacity = 0;
+    }
 
     __atomic_fetch_add(&g_uva_launches_scanned, 1, __ATOMIC_RELAXED);
 
@@ -1000,8 +1043,15 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
                     if (ctx->swaps[j].shadow_entry == e) {
                         if (writeback_required)
                             ctx->swaps[j].writeback_required = 1;
-                        *(void**)kernel_params[i] =
-                            (void*)((uintptr_t)ctx->swaps[j].tmp_dev + arg_offset);
+                        if (uva_record_param_restore(
+                                ctx, (void**)kernel_params[i], candidate) != 0) {
+                            LOG_E("[UVA-ENCRYPT] cannot record arg #%d restoration", i);
+                            protection_failed = 1;
+                            reused = 1;
+                            break;
+                        }
+                        *(void**)kernel_params[i] = (void*)((uintptr_t)
+                            ctx->swaps[j].tmp_dev + arg_offset);
                         reused = 1;
                         encrypt_hits++;
                         break;
@@ -1012,8 +1062,14 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
                     LOG_E("[UVA-ENCRYPT] too many unique UVA allocations in one launch");
                     if (newly_locked) pthread_mutex_unlock(&e->launch_lock);
                     protection_failed = 1;
-                } else if (uva_do_encrypt_swap(e, arg_offset, kernel_params, i, stream,
-                                         &ctx->swaps[ctx->n_swaps]) == 0) {
+                } else if (uva_record_param_restore(
+                               ctx, (void**)kernel_params[i], candidate) != 0) {
+                    LOG_E("[UVA-ENCRYPT] cannot record arg #%d restoration", i);
+                    if (newly_locked) pthread_mutex_unlock(&e->launch_lock);
+                    protection_failed = 1;
+                } else if (uva_do_encrypt_swap(e, arg_offset, kernel_params, i,
+                                               stream,
+                                               &ctx->swaps[ctx->n_swaps]) == 0) {
                     ctx->swaps[ctx->n_swaps].writeback_required =
                         writeback_required;
                     LOG_W("[UVA-ENCRYPT] arg #%d swap shadow=%p → tmp_dev=%p (size=%zu)",
@@ -1071,7 +1127,7 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
 
     if (protection_failed) {
         LOG_E("[UVA-ENCRYPT] protection setup failed; refusing kernel launch");
-        if (ctx && ctx->n_swaps > 0)
+        if (ctx && (ctx->n_swaps > 0 || ctx->n_restores > 0))
             (void)hook_uva_post_launch_cleanup(ctx, 0);
         return 1;
     }
@@ -1082,7 +1138,7 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
             __atomic_fetch_add(&g_uva_launches_blocked, 1, __ATOMIC_RELAXED);
             LOG_W("[UVA-LAUNCH-STRICT] REFUSING launch — kernel arg points to UVA memory");
             // 撤销已做的 encrypt swap (释放 tmp_dev)
-            if (ctx && ctx->n_swaps > 0)
+            if (ctx && (ctx->n_swaps > 0 || ctx->n_restores > 0))
                 (void)hook_uva_post_launch_cleanup(ctx, 0);
             return 1;
         }
@@ -1099,7 +1155,13 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
 CUresult hook_uva_post_launch_cleanup(hook_uva_launch_ctx_t* ctx,
                                       int kernel_submitted)
 {
-    if (!ctx || ctx->n_swaps <= 0) return (CUresult)0;
+    if (!ctx) return (CUresult)0;
+
+    /* cuLaunchKernel* consumes the parameter values during the real launch
+     * call.  Restore application-owned storage before any blocking write-back
+     * work, on success and every abort/error path. */
+    uva_restore_launch_params(ctx);
+    if (ctx->n_swaps <= 0) return (CUresult)0;
 
     CUresult final_rc = (CUresult)0;
     if (kernel_submitted) {
