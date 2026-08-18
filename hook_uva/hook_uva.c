@@ -766,7 +766,7 @@ static int uva_do_encrypt_swap(uva_shadow_entry_t* e, size_t arg_offset,
     return 0;
 }
 
-static const char* uva_kernel_name(void* function)
+const char* hook_uva_kernel_name(void* function)
 {
     const char* name = NULL;
     if (real_cuFuncGetName_uva &&
@@ -867,6 +867,31 @@ static int uva_get_param_layout(void* f, const char* kernel_name,
     return 0;
 }
 
+int hook_uva_graph_scan_enabled(void)
+{
+    return g_uva_launch_scan_on != 0;
+}
+
+int hook_uva_encrypt_enabled(void)
+{
+    return g_uva_encrypt_on != 0;
+}
+
+int hook_uva_pointer_param_layout(void* function,
+                                  uint16_t* pointer_indices,
+                                  int* pointer_count,
+                                  int* param_count,
+                                  int* truncated)
+{
+    if (!function || !pointer_indices || !pointer_count || !param_count ||
+        !truncated ||
+        (!real_cuFuncGetParamInfo_uva && !real_cuKernelGetParamInfo_uva))
+        return -1;
+    return uva_get_param_layout(function, hook_uva_kernel_name(function),
+                                pointer_indices, pointer_count, param_count,
+                                truncated);
+}
+
 
 // =============================================================================
 // C2.1 + C2.2: launch-time UVA pointer scanner (+ encrypt-swap for shadow)
@@ -888,7 +913,7 @@ int hook_uva_pre_launch_scan(void* f, void** kernel_params,
     int hit_any = 0;
     int encrypt_hits = 0;
     int protection_failed = 0;
-    const char* kernel_name = uva_kernel_name(f);
+    const char* kernel_name = hook_uva_kernel_name(f);
 
     uint16_t pointer_indices[4096];
     int pointer_count = 0;

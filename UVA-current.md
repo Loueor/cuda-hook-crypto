@@ -12,6 +12,43 @@
 
 稳定 `.so` 尚未被当前 CUDA 13/UVA 开发构建覆盖。
 
+## 2026-08-18 CUDA Graph kernel UVA 扫描与 fail-closed
+
+当前开发版已把 Graph kernel 参数接入 UVA observation registry，而不再只处理 Graph
+memcpy node。`cuGraphInstantiate*` 会递归扫描 kernel/child graph，复用
+`cuFuncGetParamInfo`/`cuKernelGetParamInfo` 参数布局 cache；8-byte pointer candidate 依次
+查询 allocation registry 和 Driver pointer attributes。只有 `vmm_mapping` 算有效 VMM
+storage，reservation-only 单独记录。
+
+命中会记录 graph/exec/node/parent/depth、kernel name、arg index、candidate、allocation ID、
+offset/size、kind、host visibility/backing location、direct-PCIe 分类和首次 replay backtrace。
+`cuGraphKernelNodeSetParams{,_v2}`、`cuGraphExecKernelNodeSetParams{,_v2}`、
+`cuGraphExecUpdate{,_v2}` 会重新分析并替换观察计划。module hash 当前仍为 `unknown`，这是
+provenance 下一项，而不是已经完成的强身份校验。
+
+保护语义已分层：`HOOK_UVA_ENCRYPT=1` 对可由 registry 证明的 direct-depth mapped pinned
+建立 Graph-native persistent shadow；Managed、HOST-backed VMM、child direct-UVA 和尚未
+支持的混合/更新形态返回 801，不让原始地址静默明文运行。细节见本文末尾的
+“CUDA Graph-native mapped pinned shadow”。
+
+direct probe 实际执行结果：mapped pinned、Managed、HOST_NUMA VMM 均由 Graph kernel 把
+值从 41 改为 42；mapped 与 HOST VMM 记录 `direct_pcie=1`，Managed 因 residency 可变记录
+unknown。保护模式下 mapped pinned 已透明执行；Managed 与 HOST VMM 仍为 801。
+node-set、exec-set、exec-update 在观察模式均正确更新并执行，保护模式均在生效前返回 801。
+
+真实 Runtime Graph 路径曾因外层 `g_in_hook=1` 直接透传，现改用独立 Graph TLS recursion
+guard 并保存/恢复外层状态。最终 R1-Distill-Qwen-7B-AWQ 回归：vLLM 扫描 2891 个 Graph
+kernel node/8729 个 pointer candidate，SGLang 扫描 1468/2451；均 `unscannable=0`，
+mapped/Managed/HOST-VMM 命中全为 0。两组 15 顺序、长 prompt、4 并发均通过，crypto
+failure 与 plaintext fallback 为 0。
+
+当前 noreg 开发构建：
+
+```text
+build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
+SHA-256: cc01e6f83257e30e33851f4abee9598355430a887e5dc30be60363920f347a0f
+```
+
 ## 2026-08-18 CUDA Graph memcpy PCIe 保护
 
 CUDA Graph 的 memcpy node 会在 `cuGraphLaunch` 内部执行，普通 `cuMemcpy*`
@@ -65,10 +102,46 @@ leaf DtoH:
 
 ```text
 build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
-SHA-256: b5718061c29477222ed4357b1f4a33e2f7752f65bbc627f399e3edbcf45d890d
+SHA-256: cc01e6f83257e30e33851f4abee9598355430a887e5dc30be60363920f347a0f
 ```
 
 详细报告见 `graph-memcpy-protection-20260818.md`。
+
+### Graph kernel 直接指针的透明保护仍是独立 PCIe 覆盖缺口
+
+Graph memcpy node 与 Graph kernel 直接解引用 host-visible UVA pointer 不是同一条路径。
+后者可能完全不调用 `cuMemcpy*`：kernel 参数直接保存 mapped pinned alias 或
+HOST-backed VMM VA，replay 时由 GPU load/store 经 PCIe 访问 host backing。Managed
+pointer 也可能因 residency/migration 产生 PCIe 数据传播。因此
+`Graph PCIe memcpy node=0` 不能排除这些路径。
+
+| Graph 中的 PCIe 路径 | 当前状态 |
+| --- | --- |
+| Graph HtoD/DtoH memcpy node | 已保护或 fail-closed |
+| Graph kernel 直接访问 mapped pinned | 已扫描/provenance；保护模式 fail-closed；透明 shadow 待实现 |
+| Graph kernel 直接访问 HOST-backed VMM | 已扫描/provenance；保护模式 fail-closed；透明 shadow 待实现 |
+| Graph kernel 使用 Managed 指针 | 已扫描/provenance；保护模式 fail-closed；迁移语义待实现 |
+
+当前 instantiate 已把 `cuGraphKernelNodeGetParams{,_v2}` 参数交给专用 Graph-UVA scanner。
+Graph replay 仍不会逐 kernel 重新进入普通 `cuLaunchKernel*` hook，所以普通 launch 和
+Graph node 统计必须分开。最新模型回归的 Graph direct-pointer 已实测为 0；vLLM 既有 156
+个 mapped pinned 命中仍属于普通 launch，不能直接归入 Graph。
+
+改进顺序如下：
+
+1. 已完成 instantiate 递归扫描、参数布局 cache、registry/attribute fallback 和主要 provenance。
+2. 已完成 node-set、exec-set、exec-update 的重新分析/观察计划替换。
+3. 已完成 `HOOK_UVA_ENCRYPT=1` 下的 fail-closed，observe-only 不改变应用行为。
+4. 下一项是为 mapped pinned/HOST VMM 建立 Graph 专用 shadow plan：每次 replay 前使用 fresh nonce
+   加密上传到 private device `T`，把 kernel 参数改成 `T+offset`；按 `UNKNOWN=RW` 在 replay
+   后认证写回。exec 持有 staging/operation generation，直到 completion 已确认。
+5. Managed 第一版保持观测/拒绝；在 CPU/GPU ownership、迁移和 dirty/write-back 语义明确
+   后再做透明转换。
+6. 用 direct/capture/child、read/write/offset、set/update、并发、多 stream 和 tag mismatch
+   probe 验证，再重跑 vLLM/SGLang Graph，分别报告 memcpy-node 与 direct-pointer 命中。
+
+完整保护流程、日志字段和验证矩阵见 `graph-memcpy-protection-20260818.md` 的
+“Graph 中全部 PCIe 路径的当前覆盖”和“Graph kernel 直接指针路径改进方案”。
 
 ## 2026-08-17 PCIe fail-closed 加固
 
@@ -710,3 +783,19 @@ AWQ 模型出现约 1.09 GB 单次 HtoD，旧默认 1024 MiB pinned pool hard bu
 新默认下重新执行两模型 × vLLM/SGLang × eager/Graph 八组完整 workload，`command.txt` 无任何 `HOOK_POOL_*` 覆盖。八组均完成 15 次顺序、1457-token 长 prompt/最多 256 new tokens 和 4 并发；async submitted=completed、failed=0、pool exhausted=0、密码学失败/明文回退/poison/quarantine=0。每组 pinned pool `trims=2`，最大 peak 为 1,126,183,168 B，证明超大 staging 未长期缓存。
 
 独立回归同时通过：四种 64 MiB async completion boundary、Runtime PTDS/PTSZ/2D、4线程/4 stream/160 pending operation，以及 tag mismatch poison/fail-fast。发布产物和完整矩阵见 `build-manifest-pool-default-2g-20260818.txt` 与 `engine-matrix-native-async-20260818.md`。
+## 2026-08-18：CUDA Graph-native mapped pinned shadow
+
+`HOOK_UVA_ENCRYPT=1` 下，Graph kernel 直接使用 mapped pinned pointer 不再统一拒绝。Hook 在
+instantiate 时创建 persistent shadow plan，克隆应用 Graph 并把命中参数改写为 private
+device shadow `T+offset`。每次 replay 的 fresh nonce、CPU AES-GCM、密文 HtoD、GPU
+认证解密、应用 kernel、GPU 加密、密文 DtoH 和 host 认证提交都位于实际执行的顶层 Graph。
+输入认证失败由 conditional node 跳过应用 body；输出认证失败不写应用 buffer，并在后续
+stream synchronize/query 返回 999。同一 exec 重叠 replay 返回 600。
+
+Probe：3 次 replay 在每次修改 host 输入后得到 42/52/62；输入、输出 tag mismatch 均返回
+999 且 host 值保持 41；node-set 后 instantiate 透明保护成功，exec-set/exec-update 因不能
+原子重建 plan 返回 801。Managed 与 HOST_NUMA-backed VMM 仍为 801。后者必须在
+`cuMemCreate/cuMemMap` 创建期虚拟化，否则建立 shadow 本身需要明文 DtoH PCIe copy。
+
+当前构建：`build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so`，SHA-256
+`df9010f01508619d64f6cec459d7d1f6abd1f4c440d4e5b8bb6ae97bfd30b2a6`；noreg ELF 检查通过。

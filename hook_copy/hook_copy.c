@@ -2332,6 +2332,9 @@ static CUresult impl_cuStreamSynchronize(CUstream stream,
         CUresult async_rc = copy_pending_finalize_scope(
             context, 0, key, (long)syscall(SYS_gettid), UINT64_MAX, 0);
         if (async_rc) rc = async_rc;
+        CUresult graph_rc = hook_graph_copy_complete_stream(
+            context, stream, per_thread);
+        if (rc == 0 && graph_rc != 0) rc = graph_rc;
     }
     g_in_hook = 0;
     return rc;
@@ -2365,6 +2368,9 @@ static CUresult impl_cuStreamQuery(CUstream stream,
         CUresult async_rc = copy_pending_finalize_scope(
             context, 0, key, (long)syscall(SYS_gettid), UINT64_MAX, 0);
         if (async_rc) rc = async_rc;
+        CUresult graph_rc = hook_graph_copy_complete_stream(
+            context, stream, per_thread);
+        if (rc == 0 && graph_rc != 0) rc = graph_rc;
     }
     g_in_hook = 0;
     return rc;

@@ -68,6 +68,8 @@ static uint64_t g_obs_created = 0;
 static uint64_t g_obs_removed = 0;
 static uint64_t g_obs_aliases = 0;
 static uint64_t g_obs_launch_hits = 0;
+static uint64_t g_obs_graph_arg_hits = 0;
+static uint64_t g_obs_graph_replay_hits = 0;
 static uint64_t g_obs_dump_files = 0;
 static uint64_t g_obs_dump_bytes = 0;
 static obs_backtrace_t* g_obs_backtraces = NULL;
@@ -995,6 +997,59 @@ void uva_obs_note_launch(void* function, const char* kernel_name,
     pthread_mutex_unlock(&g_obs_lock);
 }
 
+void uva_obs_note_graph_arg(void* graph, void* exec, void* node,
+                            void* parent_node, unsigned int child_depth,
+                            void* function, const char* kernel_name,
+                            int arg_index, uintptr_t candidate,
+                            const uva_obs_match_t* match,
+                            const char* fallback_kind,
+                            const char* phase, int direct_pcie,
+                            int capture_replay_backtrace)
+{
+    if (!g_obs_on || !candidate) return;
+    if (!phase) phase = "unknown";
+    if (!fallback_kind) fallback_kind = "unknown";
+    pthread_mutex_lock(&g_obs_lock);
+    if (capture_replay_backtrace) g_obs_graph_replay_hits++;
+    else g_obs_graph_arg_hits++;
+    uint64_t replay_bt = capture_replay_backtrace
+                       ? capture_backtrace_locked(4) : 0;
+    int fd = provenance_fd_locked();
+    const char* kind = match ? kind_name(match->kind) : fallback_kind;
+    if (fd >= 0) {
+        char escaped_name[1024];
+        char escaped_phase[128];
+        json_escape(escaped_name, sizeof(escaped_name), kernel_name);
+        json_escape(escaped_phase, sizeof(escaped_phase), phase);
+        uint64_t seq = provenance_seq_locked();
+        dprintf(fd,
+                "{\"schema\":1,\"event\":\"graph_kernel_arg\",\"seq\":%llu,\"time_ns\":%llu,\"pid\":%d,\"tid\":%ld,\"phase\":\"%s\",\"graph\":\"%p\",\"exec\":\"%p\",\"node\":\"%p\",\"parent_node\":\"%p\",\"child_depth\":%u,\"allocation_id\":%llu,\"kind\":\"%s\",\"function\":\"%p\",\"kernel_name\":\"%s\",\"module_hash\":\"unknown\",\"arg_index\":%d,\"candidate\":\"0x%llx\",\"offset\":%zu,\"allocation_size\":%zu,\"mapped\":%d,\"host_visible\":%d,\"location_type\":%d,\"location_id\":%d,\"direct_pcie\":%s,\"first_replay_backtrace_id\":%llu}\n",
+                (unsigned long long)seq, monotonic_ns(), (int)getpid(),
+                current_tid(), escaped_phase, graph, exec, node, parent_node,
+                child_depth,
+                (unsigned long long)(match ? match->id : 0), kind, function,
+                escaped_name, arg_index, (unsigned long long)candidate,
+                match ? match->offset : 0, match ? match->size : 0,
+                match ? match->mapped : 0, match ? match->host_visible : 1,
+                match ? match->location_type : 0,
+                match ? match->location_id : -1,
+                direct_pcie > 0 ? "true" :
+                direct_pcie == 0 ? "false" : "null",
+                (unsigned long long)replay_bt);
+    }
+    dprintf(STDERR_FILENO,
+            "[UVA-GRAPH-KERNEL-ARG] phase=%s graph=%p exec=%p node=%p parent=%p depth=%u function=%p kernel=%s arg=%d ptr=%p id=%llu kind=%s offset=%zu size=%zu mapped=%d host_visible=%d location_type=%d location_id=%d direct_pcie=%d replay_bt=%llu\n",
+            phase, graph, exec, node, parent_node, child_depth, function,
+            kernel_name ? kernel_name : "(unknown)", arg_index,
+            (void*)candidate, (unsigned long long)(match ? match->id : 0),
+            kind, match ? match->offset : 0, match ? match->size : 0,
+            match ? match->mapped : 0, match ? match->host_visible : 1,
+            match ? match->location_type : 0,
+            match ? match->location_id : -1, direct_pcie,
+            (unsigned long long)replay_bt);
+    pthread_mutex_unlock(&g_obs_lock);
+}
+
 void uva_obs_note_copy_ex(const char* api, const char* direction,
                           uintptr_t src, uintptr_t dst, size_t size,
                           void* stream, CUresult result,
@@ -1104,13 +1159,15 @@ void uva_obs_dump_summary(FILE* out)
         if (h->released) released++;
     }
     fprintf(out,
-            "\n  [UVA OBS REGISTRY] created=%lu removed=%lu active=%lu aliases=%lu launch_hits=%lu\n"
+            "\n  [UVA OBS REGISTRY] created=%lu removed=%lu active=%lu aliases=%lu launch_hits=%lu graph_arg_hits=%lu graph_replay_hits=%lu\n"
             "    pinned=%lu managed=%lu device=%lu device_free_pending=%lu vmm_reservations=%lu vmm_mappings=%lu handles=%lu released_handles=%lu\n"
             "    interval_index=%zu entries rebuilds=%lu lookups=%lu fallbacks=%lu dirty=%d\n"
             "    dump_files=%lu dump_bytes=%lu dump_dir=%s\n",
             (unsigned long)g_obs_created, (unsigned long)g_obs_removed,
             (unsigned long)active, (unsigned long)g_obs_aliases,
-            (unsigned long)g_obs_launch_hits, (unsigned long)pinned,
+            (unsigned long)g_obs_launch_hits,
+            (unsigned long)g_obs_graph_arg_hits,
+            (unsigned long)g_obs_graph_replay_hits, (unsigned long)pinned,
             (unsigned long)managed, (unsigned long)devices, (unsigned long)pending, (unsigned long)reservations,
             (unsigned long)mappings, (unsigned long)handles,
             (unsigned long)released, g_obs_interval_count,

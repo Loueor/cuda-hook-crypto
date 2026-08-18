@@ -353,6 +353,23 @@ __global__ void kernel_ctr_xor_if_ok(
 static const void* __attribute__((used)) g_keep_ctr_if_ok_entry =
     (const void*)kernel_ctr_xor_if_ok;
 
+// CUDA Graph-native UVA protection gate.  Authentication kernels write one
+// byte per protected allocation.  This kernel is the only writer of the
+// conditional handle and therefore avoids the undefined multi-writer case.
+extern "C" __global__ void hook_graph_condition_all_ok(
+    const uint8_t* d_ok, uint32_t count,
+    cudaGraphConditionalHandle conditional_handle)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    unsigned int all_ok = 1u;
+    for (uint32_t i = 0; i < count; ++i)
+        all_ok &= (d_ok[i] == 1u) ? 1u : 0u;
+    cudaGraphSetConditional(conditional_handle, all_ok);
+}
+
+static const void* __attribute__((used)) g_keep_graph_condition_entry =
+    (const void*)hook_graph_condition_all_ok;
+
 
 // =============================================================================
 // Kernel 2: Phase 1 — per-chunk aggregate

@@ -97,6 +97,14 @@ int  uva_obs_lookup_reservation(uintptr_t candidate, uva_obs_match_t* out);
 void uva_obs_note_launch(void* function, const char* kernel_name,
                          int arg_index, uintptr_t candidate,
                          void* stream, const uva_obs_match_t* match);
+void uva_obs_note_graph_arg(void* graph, void* exec, void* node,
+                            void* parent_node, unsigned int child_depth,
+                            void* function, const char* kernel_name,
+                            int arg_index, uintptr_t candidate,
+                            const uva_obs_match_t* match,
+                            const char* fallback_kind,
+                            const char* phase, int direct_pcie,
+                            int capture_replay_backtrace);
 void uva_obs_note_copy(const char* api, const char* direction,
                        uintptr_t src, uintptr_t dst, size_t size,
                        void* stream, CUresult result);

@@ -289,6 +289,20 @@ typedef struct {
     uint64_t graph_copy_dtoh;
     uint64_t graph_copy_rejected;
     uint64_t graph_copy_exec_updates_rejected;
+    uint64_t graph_uva_nodes_scanned;
+    uint64_t graph_uva_args_examined;
+    uint64_t graph_uva_mapped_hits;
+    uint64_t graph_uva_managed_hits;
+    uint64_t graph_uva_host_vmm_hits;
+    uint64_t graph_uva_attr_hits;
+    uint64_t graph_uva_reservations;
+    uint64_t graph_uva_unscannable;
+    uint64_t graph_uva_exec_plans;
+    uint64_t graph_uva_first_replays;
+    uint64_t graph_uva_rejected;
+    uint64_t graph_uva_node_sets;
+    uint64_t graph_uva_exec_sets;
+    uint64_t graph_uva_exec_updates;
 
     // CUBIN
     uint64_t cubin_modules_loaded;

@@ -428,3 +428,39 @@
   `graph-memcpy-protection-20260818.md`：最终构建/实验结论，保留。
 - 稳定库 `/home/guanghui/LLM_test/cuda-hook-crypto-main/libhook_sm_89.so` 未覆盖；
   CUDA 13 host-stub/fatbin 冲突仍冻结。
+
+# 2026-08-18 Graph kernel direct-pointer PCIe 覆盖文档补充
+
+- 更新 `graph-memcpy-protection-20260818.md`：区分 Graph memcpy node 与 Graph kernel
+  直接访问 mapped pinned/HOST-backed VMM/Managed，增加当前覆盖矩阵、分阶段保护方案和
+  probe/真实模型验证矩阵。
+- 更新 `UVA-current.md`：明确 `Graph PCIe memcpy node=0` 不能排除 kernel-direct PCIe，
+  当前 Graph kernel 参数尚未进入 UVA scanner/protection。
+- 本次仅修改 Markdown，没有修改源码、重新构建 `.so` 或生成新的 payload/实验目录；现有
+  noreg 构建 SHA-256 保持不变。
+
+# 2026-08-18 Graph kernel UVA 扫描/fail-closed 实现与回归
+
+- 修改当前开发源码与 Git 工作树：Graph instantiate 递归扫描 kernel 参数，新增
+  `[UVA-GRAPH-KERNEL-ARG]`/JSONL provenance、first-replay backtrace、Graph-UVA 统一 stats。
+- 覆盖 `cuGraphKernelNodeSetParams{,_v2}`、`cuGraphExecKernelNodeSetParams{,_v2}`、
+  `cuGraphExecUpdate{,_v2}` 的重新扫描/观察计划替换；保护模式对尚无透明 shadow 的
+  mapped/Managed/HOST-VMM direct pointer 返回 801，无明文 fallback。
+- 修复真实 CUDA Runtime Graph 进入 Driver wrapper 时因外层 `g_in_hook=1` 跳过生命周期的
+  缺陷，改为独立 Graph TLS recursion guard，并保存/恢复外层状态。
+- 新增 `tools/graph_uva_direct_probe.c`、`tools/graph_uva_update_probe.c`。mapped、Managed、
+  HOST_NUMA VMM direct probe 和 node-set/exec-set/exec-update 正向验证均通过；保护模式负向
+  验证全部按预期返回 801。
+- 真实 R1-Distill-Qwen-7B-AWQ Graph 回归：vLLM 15 顺序 + 长 prompt + 4 并发通过，扫描
+  2891 个 Graph kernel node/8729 个 pointer candidate；SGLang 同一 workload 通过，扫描
+  1468/2451；两者 `unscannable=0`，mapped/Managed/HOST-VMM 命中均为 0。
+- 当前开发发布产物：
+  `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so`，
+  SHA-256 `cc01e6f83257e30e33851f4abee9598355430a887e5dc30be60363920f347a0f`；
+  ELF 仍无 nvcc Runtime registration symbols，稳定库未覆盖。
+- `/tmp` 下 probe 可执行文件、stdout/stderr 和临时 runner 脚本均为可重建实验产物；未自动
+  删除。模型回归证据保留在
+  `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/graph-uva-model-regression-20260818`。
+- 新增 Git 跟踪候选 `CURRENT-HANDOFF.md`，并在
+  `/home/guanghui/LLM_test/CURRENT-HANDOFF.md` 建立指向它的符号链接，作为新对话唯一转接
+  入口；文件不含 payload、token 或私钥，应长期保留并随实质性变更更新。

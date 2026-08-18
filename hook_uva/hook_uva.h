@@ -45,6 +45,18 @@ void hook_uva_page_install_after_signals(void);
 // by hook_cubin_load before a new module can reuse a function handle.
 void hook_uva_param_cache_invalidate_all(void);
 
+// CUDA Graph kernel nodes do not re-enter cuLaunchKernel* during replay.
+// The graph lifecycle owner uses these read-only helpers to reuse the ordinary
+// launch scanner's exact parameter layout cache and configuration.
+int hook_uva_graph_scan_enabled(void);
+int hook_uva_encrypt_enabled(void);
+const char* hook_uva_kernel_name(void* function);
+int hook_uva_pointer_param_layout(void* function,
+                                  uint16_t* pointer_indices,
+                                  int* pointer_count,
+                                  int* param_count,
+                                  int* truncated);
+
 // 由 hook_main destructor 调用 (也可从 SIGUSR1 handler 调). 打每个 API 的
 // 命中次数 + 累计字节数; 从未命中的 API 不显示.
 void hook_uva_dump(FILE* out);

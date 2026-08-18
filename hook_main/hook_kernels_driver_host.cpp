@@ -5,6 +5,11 @@
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
+#include <atomic>
+#include <new>
+#include <vector>
+#include "hook_graph_crypto.h"
+#include "hook_graph_native.h"
 
 extern "C" unsigned char g_decrypt_cubin[];
 extern "C" unsigned int  g_decrypt_cubin_len;
@@ -40,6 +45,7 @@ static CUfunction f_finalize_verify = nullptr;
 static CUfunction f_single_verify = nullptr;
 static CUfunction f_finalize_tag = nullptr;
 static CUfunction f_single_tag = nullptr;
+static CUfunction f_graph_condition = nullptr;
 
 static int trace_enabled()
 {
@@ -117,7 +123,8 @@ extern "C" void hook_cuda_init(void)
         resolve(&f_finalize_tag,
                 "_Z23kernel_gcm_finalize_tagPKhS0_S0_mPKjS0_Ph") ||
         resolve(&f_single_tag,
-                "_Z25kernel_gcm_singlewarp_tagPKhmPKjS0_Ph")) {
+                "_Z25kernel_gcm_singlewarp_tagPKhmPKjS0_Ph") ||
+        resolve(&f_graph_condition, "hook_graph_condition_all_ok")) {
         fprintf(stderr, "[DRV-NOREG] module initialization failed rc=%d\n", (int)rc);
         abort();
     }
@@ -378,6 +385,721 @@ extern "C" int hook_gpu_encrypt(void* p, uint64_t n,
 {
     int rc = hook_gpu_encrypt_stream(p, n, nonce, tag, nullptr);
     if (!rc && cuCtxSynchronize() != CUDA_SUCCESS) return -1;
+    return rc;
+}
+
+static CUresult graph_add_kernel_node(
+    CUgraphNode* out, CUgraph graph, const CUgraphNode* dependencies,
+    size_t dependency_count, CUfunction function,
+    unsigned gx, unsigned bx, void** arguments)
+{
+    CUDA_KERNEL_NODE_PARAMS params{};
+    params.func = function;
+    params.gridDimX = gx;
+    params.gridDimY = 1;
+    params.gridDimZ = 1;
+    params.blockDimX = bx;
+    params.blockDimY = 1;
+    params.blockDimZ = 1;
+    params.kernelParams = arguments;
+    Guard guard;
+    return cuGraphAddKernelNode(out, graph, dependencies, dependency_count,
+                                &params);
+}
+
+static CUresult graph_add_copy_1d(
+    CUgraphNode* out, CUgraph graph, const CUgraphNode* dependencies,
+    size_t dependency_count, CUdeviceptr destination, CUdeviceptr source,
+    size_t bytes)
+{
+    CUDA_MEMCPY3D params{};
+    params.srcMemoryType = CU_MEMORYTYPE_HOST;
+    params.srcHost = (const void*)(uintptr_t)source;
+    params.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    params.dstDevice = destination;
+    params.WidthInBytes = bytes;
+    params.Height = 1;
+    params.Depth = 1;
+    Guard guard;
+    return cuGraphAddMemcpyNode(out, graph, dependencies, dependency_count,
+                               &params, g_init_ctx);
+}
+
+extern "C" int hook_graph_crypto_resource_init(
+    hook_graph_crypto_resource_t* resource, uint64_t bytes)
+{
+    if (!resource || !bytes) return CUDA_ERROR_INVALID_VALUE;
+    memset(resource, 0, sizeof(*resource));
+    hook_cuda_init();
+    if (!g_initialized) return CUDA_ERROR_NOT_INITIALIZED;
+    uint64_t chunks64 = (bytes + CHUNK_BYTES - 1u) / CHUNK_BYTES;
+    if (chunks64 > UINT32_MAX) return CUDA_ERROR_NOT_SUPPORTED;
+    size_t scratch = bytes < SINGLE_WARP_THRESHOLD
+                   ? 0 : (size_t)chunks64 * 16u;
+    size_t metadata = 64u;
+    if (scratch > (SIZE_MAX - metadata) / 2u)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    size_t total = metadata + 2u * scratch;
+    CUdeviceptr allocation = 0;
+    {
+        Guard guard;
+        CUresult rc = cuMemAlloc(&allocation, total);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
+    resource->allocation = (uint64_t)allocation;
+    resource->allocation_bytes = total;
+    resource->nonce_in = resource->allocation;
+    resource->tag_in = resource->allocation + 16u;
+    resource->nonce_out = resource->allocation + 32u;
+    resource->tag_out = resource->allocation + 48u;
+    resource->scratch_a = resource->allocation + metadata;
+    resource->scratch_b = resource->scratch_a + scratch;
+    resource->scratch_bytes = scratch;
+    return CUDA_SUCCESS;
+}
+
+extern "C" void hook_graph_crypto_resource_destroy(
+    hook_graph_crypto_resource_t* resource)
+{
+    if (!resource || !resource->allocation) return;
+    Guard guard;
+    (void)cuMemFree((CUdeviceptr)resource->allocation);
+    memset(resource, 0, sizeof(*resource));
+}
+
+extern "C" bool hook_cpu_aes_gcm_encrypt_to(
+    const uint8_t*, uint8_t*, uint64_t, const uint8_t*, const uint8_t*,
+    uint8_t[16]);
+extern "C" int hook_cpu_aes_gcm_decrypt(
+    uint8_t*, uint64_t, const uint8_t*, const uint8_t*, const uint8_t[16]);
+extern "C" void hook_derive_nonce(uint8_t[12], const uint8_t[8]);
+
+struct NativeShadow {
+    uint64_t base = 0;
+    uint64_t host_base = 0;
+    size_t bytes = 0;
+    CUdeviceptr device = 0;
+    void* host_allocation = nullptr;
+    uint8_t* cipher_in = nullptr;
+    uint8_t* cipher_out = nullptr;
+    uint8_t* nonce_in = nullptr;
+    uint8_t* tag_in = nullptr;
+    uint8_t* nonce_out = nullptr;
+    uint8_t* tag_out = nullptr;
+    uint8_t* ready = nullptr;
+    hook_graph_crypto_resource_t crypto{};
+};
+
+struct NativeGraphPlan {
+    CUcontext context = nullptr;
+    CUgraph top = nullptr;
+    CUgraph clone = nullptr;
+    CUdeviceptr device_ok = 0;
+    std::vector<NativeShadow> shadows;
+    std::atomic<int> in_flight{0};
+    std::atomic<int> completed{0};
+    std::atomic<int> auth_result{0};
+    CUstream last_stream = nullptr;
+    int last_per_thread = 0;
+    uint8_t key[16]{};
+};
+
+static std::atomic<int> g_graph_input_tamper_used{0};
+static std::atomic<int> g_graph_output_tamper_used{0};
+
+static bool native_test_once(const char* name, std::atomic<int>& used)
+{
+    const char* value = getenv(name);
+    if (!value || value[0] != '1') return false;
+    int expected = 0;
+    return used.compare_exchange_strong(expected, 1,
+                                        std::memory_order_acq_rel);
+}
+
+static const uint8_t GRAPH_IN_PREFIX[8] = {
+    'G','R','A','P','H','I','N','0'
+};
+static const uint8_t GRAPH_OUT_PREFIX[8] = {
+    'G','R','A','P','H','O','U','T'
+};
+
+static void CUDA_CB native_graph_pre(void* opaque)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)opaque;
+    if (!plan) return;
+    int ok = 1;
+    plan->completed.store(0, std::memory_order_release);
+    plan->auth_result.store(0, std::memory_order_release);
+    for (NativeShadow& shadow : plan->shadows) {
+        *shadow.ready = 0;
+        hook_derive_nonce(shadow.nonce_in, GRAPH_IN_PREFIX);
+        hook_derive_nonce(shadow.nonce_out, GRAPH_OUT_PREFIX);
+        if (!hook_cpu_aes_gcm_encrypt_to(
+                (const uint8_t*)(uintptr_t)shadow.host_base,
+                shadow.cipher_in, shadow.bytes, plan->key,
+                shadow.nonce_in, shadow.tag_in)) {
+            memset(shadow.cipher_in, 0, shadow.bytes);
+            memset(shadow.tag_in, 0xa5, 16);
+            ok = 0;
+        }
+    }
+    if (!plan->shadows.empty() && native_test_once(
+            "HOOK_TEST_GRAPH_UVA_INPUT_TAG_MISMATCH_ONCE",
+            g_graph_input_tamper_used))
+        plan->shadows[0].tag_in[0] ^= 0x80u;
+    if (!ok) plan->auth_result.store(-1, std::memory_order_release);
+}
+
+static void CUDA_CB native_graph_post(void* opaque)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)opaque;
+    if (!plan) return;
+    int ok = plan->auth_result.load(std::memory_order_acquire) >= 0;
+    if (!plan->shadows.empty() && native_test_once(
+            "HOOK_TEST_GRAPH_UVA_OUTPUT_TAG_MISMATCH_ONCE",
+            g_graph_output_tamper_used))
+        plan->shadows[0].tag_out[0] ^= 0x80u;
+    for (NativeShadow& shadow : plan->shadows) {
+        int authenticated = *shadow.ready == 1u &&
+            hook_cpu_aes_gcm_decrypt(
+                shadow.cipher_out, shadow.bytes, plan->key,
+                shadow.nonce_out, shadow.tag_out) == 1;
+        if (authenticated) {
+            memcpy((void*)(uintptr_t)shadow.host_base,
+                   shadow.cipher_out, shadow.bytes);
+        } else {
+            ok = 0;
+        }
+        memset(shadow.cipher_out, 0, shadow.bytes);
+        *shadow.ready = 0;
+    }
+    plan->auth_result.store(ok ? 1 : -1, std::memory_order_release);
+    plan->completed.store(1, std::memory_order_release);
+    plan->in_flight.store(0, std::memory_order_release);
+}
+
+static CUresult native_add_copy(
+    CUgraphNode* out, CUgraph graph, const CUgraphNode* dependencies,
+    size_t dependency_count, int direction, void* host,
+    CUdeviceptr device, size_t bytes)
+{
+    CUDA_MEMCPY3D params{};
+    if (direction == 1) {
+        params.srcMemoryType = CU_MEMORYTYPE_HOST;
+        params.srcHost = host;
+        params.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        params.dstDevice = device;
+    } else {
+        params.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        params.srcDevice = device;
+        params.dstMemoryType = CU_MEMORYTYPE_HOST;
+        params.dstHost = host;
+    }
+    params.WidthInBytes = bytes;
+    params.Height = 1;
+    params.Depth = 1;
+    Guard guard;
+    return cuGraphAddMemcpyNode(out, graph, dependencies, dependency_count,
+                               &params, g_init_ctx);
+}
+
+static void native_plan_free(NativeGraphPlan* plan)
+{
+    if (!plan) return;
+    Guard guard;
+    if (plan->top) (void)cuGraphDestroy(plan->top);
+    if (plan->clone) (void)cuGraphDestroy(plan->clone);
+    if (plan->device_ok) (void)cuMemFree(plan->device_ok);
+    for (NativeShadow& shadow : plan->shadows) {
+        hook_graph_crypto_resource_destroy(&shadow.crypto);
+        if (shadow.device) (void)cuMemFree(shadow.device);
+        if (shadow.host_allocation)
+            (void)cuMemFreeHost(shadow.host_allocation);
+    }
+    delete plan;
+}
+
+extern "C" int hook_graph_native_prepare_mapped(
+    void* original_graph_value, void* context_value,
+    const hook_graph_native_arg_t* arguments, size_t argument_count,
+    void** transformed_graph, void** native_plan)
+{
+    if (transformed_graph) *transformed_graph = nullptr;
+    if (native_plan) *native_plan = nullptr;
+    if (!original_graph_value || !context_value || !arguments ||
+        !argument_count || !transformed_graph || !native_plan)
+        return CUDA_ERROR_INVALID_VALUE;
+    hook_cuda_init();
+    if (!g_initialized || (CUcontext)context_value != g_init_ctx)
+        return CUDA_ERROR_NOT_SUPPORTED;
+
+    NativeGraphPlan* plan = new (std::nothrow) NativeGraphPlan();
+    if (!plan) return CUDA_ERROR_OUT_OF_MEMORY;
+    plan->context = (CUcontext)context_value;
+    memcpy(plan->key, hook_get_key(), 16);
+
+    CUresult rc = CUDA_SUCCESS;
+    {
+        Guard guard;
+        rc = cuGraphClone(&plan->clone, (CUgraph)original_graph_value);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+
+    for (size_t i = 0; i < argument_count; ++i) {
+        const hook_graph_native_arg_t& arg = arguments[i];
+        size_t shadow_index = plan->shadows.size();
+        for (size_t j = 0; j < plan->shadows.size(); ++j) {
+            if (plan->shadows[j].base == arg.allocation_base) {
+                shadow_index = j;
+                break;
+            }
+        }
+        if (shadow_index == plan->shadows.size()) {
+            NativeShadow shadow;
+            shadow.base = arg.allocation_base;
+            shadow.host_base = arg.host_base;
+            shadow.bytes = arg.allocation_size;
+            if (!shadow.host_base || !shadow.bytes ||
+                shadow.bytes > (SIZE_MAX - 128u) / 2u) {
+                native_plan_free(plan);
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            size_t host_bytes = 2u * shadow.bytes + 128u;
+            {
+                Guard guard;
+                rc = cuMemHostAlloc(&shadow.host_allocation, host_bytes,
+                                    CU_MEMHOSTALLOC_PORTABLE);
+                if (rc == CUDA_SUCCESS)
+                    rc = cuMemAlloc(&shadow.device, shadow.bytes);
+            }
+            if (rc != CUDA_SUCCESS ||
+                hook_graph_crypto_resource_init(&shadow.crypto,
+                                                shadow.bytes) != CUDA_SUCCESS) {
+                if (shadow.device) { Guard guard; (void)cuMemFree(shadow.device); }
+                if (shadow.host_allocation) { Guard guard; (void)cuMemFreeHost(shadow.host_allocation); }
+                native_plan_free(plan);
+                return rc != CUDA_SUCCESS ? rc : CUDA_ERROR_OUT_OF_MEMORY;
+            }
+            uint8_t* host = (uint8_t*)shadow.host_allocation;
+            shadow.cipher_in = host;
+            shadow.cipher_out = host + shadow.bytes;
+            uint8_t* meta = host + 2u * shadow.bytes;
+            shadow.nonce_in = meta;
+            shadow.tag_in = meta + 16;
+            shadow.nonce_out = meta + 32;
+            shadow.tag_out = meta + 48;
+            shadow.ready = meta + 64;
+            memset(meta, 0, 128);
+            plan->shadows.push_back(shadow);
+        }
+    }
+    {
+        Guard guard;
+        rc = cuMemAlloc(&plan->device_ok, plan->shadows.size());
+        if (rc == CUDA_SUCCESS) rc = cuGraphCreate(&plan->top, 0);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+
+    // Replace all pointer arguments in the private clone while restoring the
+    // application's argument storage immediately after each SetParams call.
+    std::vector<CUgraphNode> handled;
+    for (size_t i = 0; i < argument_count; ++i) {
+        CUgraphNode original = (CUgraphNode)arguments[i].original_node;
+        bool seen = false;
+        for (CUgraphNode n : handled) if (n == original) seen = true;
+        if (seen) continue;
+        CUgraphNode clone_node = nullptr;
+        CUDA_KERNEL_NODE_PARAMS params{};
+        {
+            Guard guard;
+            rc = cuGraphNodeFindInClone(&clone_node, original, plan->clone);
+            if (rc == CUDA_SUCCESS)
+                rc = cuGraphKernelNodeGetParams(clone_node, &params);
+        }
+        if (rc != CUDA_SUCCESS || !params.kernelParams) {
+            native_plan_free(plan);
+            return rc != CUDA_SUCCESS ? rc : CUDA_ERROR_NOT_SUPPORTED;
+        }
+        struct Saved { void** slot; void* value; };
+        std::vector<Saved> saved;
+        for (size_t k = 0; k < argument_count; ++k) {
+            if ((CUgraphNode)arguments[k].original_node != original) continue;
+            NativeShadow* shadow = nullptr;
+            for (NativeShadow& s : plan->shadows)
+                if (s.base == arguments[k].allocation_base) shadow = &s;
+            if (!shadow || arguments[k].candidate < shadow->base ||
+                arguments[k].candidate - shadow->base >= shadow->bytes) {
+                native_plan_free(plan);
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            void** slot = (void**)params.kernelParams[arguments[k].arg_index];
+            if (!slot) continue;
+            saved.push_back({slot, *slot});
+            *slot = (void*)(uintptr_t)(
+                (uint64_t)shadow->device +
+                (arguments[k].candidate - shadow->base));
+        }
+        {
+            Guard guard;
+            rc = cuGraphKernelNodeSetParams(clone_node, &params);
+        }
+        for (const Saved& item : saved) *item.slot = item.value;
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+        handled.push_back(original);
+    }
+
+    CUDA_HOST_NODE_PARAMS host_params{};
+    host_params.fn = native_graph_pre;
+    host_params.userData = plan;
+    CUgraphNode pre = nullptr;
+    {
+        Guard guard;
+        rc = cuGraphAddHostNode(&pre, plan->top, nullptr, 0, &host_params);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+
+    std::vector<CUgraphNode> decrypt_tails;
+    for (size_t i = 0; i < plan->shadows.size(); ++i) {
+        NativeShadow& shadow = plan->shadows[i];
+        CUgraphNode data_copy = nullptr;
+        rc = native_add_copy(&data_copy, plan->top, &pre, 1, 1,
+                             shadow.cipher_in, shadow.device, shadow.bytes);
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+        void* tail = nullptr;
+        rc = (CUresult)hook_graph_crypto_add_decrypt(
+            plan->top, pre, data_copy, &shadow.crypto,
+            (uint64_t)shadow.device, shadow.bytes,
+            shadow.nonce_in, shadow.tag_in,
+            (uint64_t)plan->device_ok + i, &tail);
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+        decrypt_tails.push_back((CUgraphNode)tail);
+    }
+
+    CUgraphConditionalHandle conditional = 0;
+    {
+        Guard guard;
+        rc = cuGraphConditionalHandleCreate(
+            &conditional, plan->top, plan->context, 0,
+            CU_GRAPH_COND_ASSIGN_DEFAULT);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+    void* gate = nullptr;
+    rc = (CUresult)hook_graph_crypto_add_condition_gate(
+        plan->top, (void* const*)decrypt_tails.data(), decrypt_tails.size(),
+        (uint64_t)plan->device_ok, (uint32_t)plan->shadows.size(),
+        (uint64_t)conditional, &gate);
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+
+    CUgraphNodeParams conditional_params{};
+    conditional_params.type = CU_GRAPH_NODE_TYPE_CONDITIONAL;
+    conditional_params.conditional.handle = conditional;
+    conditional_params.conditional.type = CU_GRAPH_COND_TYPE_IF;
+    conditional_params.conditional.size = 1;
+    conditional_params.conditional.ctx = plan->context;
+    CUgraphNode conditional_node = nullptr;
+    CUgraphNode gate_node = (CUgraphNode)gate;
+    {
+        Guard guard;
+        rc = cuGraphAddNode(&conditional_node, plan->top, &gate_node,
+                            1, &conditional_params);
+    }
+    if (rc != CUDA_SUCCESS || !conditional_params.conditional.phGraph_out) {
+        native_plan_free(plan);
+        return rc != CUDA_SUCCESS ? rc : CUDA_ERROR_NOT_SUPPORTED;
+    }
+    CUgraph body = conditional_params.conditional.phGraph_out[0];
+    CUgraphNode app = nullptr;
+    {
+        Guard guard;
+        rc = cuGraphAddChildGraphNode(&app, body, nullptr, 0, plan->clone);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+
+    for (size_t i = 0; i < plan->shadows.size(); ++i) {
+        NativeShadow& shadow = plan->shadows[i];
+        void* encrypt_tail = nullptr;
+        rc = (CUresult)hook_graph_crypto_add_encrypt(
+            body, app, &shadow.crypto, (uint64_t)shadow.device,
+            shadow.bytes, shadow.nonce_out, &encrypt_tail);
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+        CUgraphNode tail = (CUgraphNode)encrypt_tail;
+        CUgraphNode cipher_copy = nullptr, tag_copy = nullptr, ready_copy = nullptr;
+        rc = native_add_copy(&cipher_copy, body, &tail, 1, 2,
+                             shadow.cipher_out, shadow.device, shadow.bytes);
+        if (rc == CUDA_SUCCESS)
+            rc = native_add_copy(&tag_copy, body, &tail, 1, 2,
+                                 shadow.tag_out,
+                                 (CUdeviceptr)shadow.crypto.tag_out, 16);
+        if (rc == CUDA_SUCCESS)
+            rc = native_add_copy(&ready_copy, body, &tail, 1, 2,
+                                 shadow.ready, plan->device_ok + i, 1);
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+    }
+
+    CUDA_HOST_NODE_PARAMS post_params{};
+    post_params.fn = native_graph_post;
+    post_params.userData = plan;
+    CUgraphNode post = nullptr;
+    {
+        Guard guard;
+        rc = cuGraphAddHostNode(&post, plan->top, &conditional_node, 1,
+                                &post_params);
+    }
+    if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+    *transformed_graph = plan->top;
+    *native_plan = plan;
+    return CUDA_SUCCESS;
+}
+
+extern "C" void hook_graph_native_destroy(void* native_plan)
+{
+    native_plan_free((NativeGraphPlan*)native_plan);
+}
+
+extern "C" int hook_graph_native_before_launch(
+    void* native_plan, void* stream, int per_thread)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
+    if (!plan) return CUDA_SUCCESS;
+    if (plan->auth_result.load(std::memory_order_acquire) < 0)
+        return CUDA_ERROR_UNKNOWN;
+    int expected = 0;
+    if (!plan->in_flight.compare_exchange_strong(
+            expected, 1, std::memory_order_acq_rel))
+        return CUDA_ERROR_NOT_READY;
+    plan->last_stream = (CUstream)stream;
+    plan->last_per_thread = per_thread;
+    return CUDA_SUCCESS;
+}
+
+extern "C" void hook_graph_native_after_launch(
+    void* native_plan, int launch_result)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
+    if (plan && launch_result != CUDA_SUCCESS)
+        plan->in_flight.store(0, std::memory_order_release);
+}
+
+extern "C" int hook_graph_native_complete_stream(
+    void* native_plan, void* stream, int per_thread)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
+    if (!plan || plan->last_stream != (CUstream)stream ||
+        plan->last_per_thread != per_thread ||
+        !plan->completed.load(std::memory_order_acquire))
+        return CUDA_SUCCESS;
+    int result = plan->auth_result.exchange(0, std::memory_order_acq_rel);
+    plan->completed.store(0, std::memory_order_release);
+    return result < 0 ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
+}
+
+extern "C" int hook_graph_native_is_in_flight(void* native_plan)
+{
+    NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
+    return plan && plan->in_flight.load(std::memory_order_acquire) != 0;
+}
+
+static CUresult graph_add_verify(
+    CUgraph graph, const CUgraphNode* dependencies, size_t dependency_count,
+    hook_graph_crypto_resource_t* resource, CUdeviceptr data, uint64_t len,
+    CUdeviceptr ok, CUgraphNode* tail)
+{
+    CUdeviceptr nonce = (CUdeviceptr)resource->nonce_in;
+    CUdeviceptr tag = (CUdeviceptr)resource->tag_in;
+    if (len < SINGLE_WARP_THRESHOLD) {
+        void* args[] = { &data, &len, &g_rk, &nonce, &tag, &ok };
+        return graph_add_kernel_node(tail, graph, dependencies,
+                                     dependency_count, f_single_verify,
+                                     1, 32, args);
+    }
+
+    uint32_t chunks = (uint32_t)((len + CHUNK_BYTES - 1u) / CHUNK_BYTES);
+    uint32_t full = (uint32_t)(len / CHUNK_BYTES);
+    uint32_t rem = (uint32_t)(len % CHUNK_BYTES);
+    uint32_t last_blocks = rem ? (rem + 15u) / 16u : 0;
+    uint32_t combine_n = rem ? full : chunks;
+    Layer layers[MAX_LAYERS];
+    int layer_count = plan(combine_n, layers);
+    if (combine_n > 1 && layer_count == 0) return CUDA_ERROR_NOT_SUPPORTED;
+
+    CUdeviceptr a = (CUdeviceptr)resource->scratch_a;
+    CUdeviceptr b = (CUdeviceptr)resource->scratch_b;
+    void* phase_args[] = { &data, &len, &g_h_data, &a };
+    CUgraphNode previous = nullptr;
+    CUresult rc = graph_add_kernel_node(
+        &previous, graph, dependencies, dependency_count, f_phase1,
+        chunks, 32, phase_args);
+    CUdeviceptr in = a, out = b;
+    for (int i = 0; rc == CUDA_SUCCESS && i < layer_count; ++i) {
+        CUdeviceptr hp = g_h_combine + (size_t)i * 32u * 16u;
+        void* combine_args[] = {
+            &in, &layers[i].in, &layers[i].pad, &hp, &out
+        };
+        CUgraphNode next = nullptr;
+        rc = graph_add_kernel_node(&next, graph, &previous, 1, f_combine,
+                                   layers[i].groups, 32, combine_args);
+        previous = next;
+        CUdeviceptr swap = in; in = out; out = swap;
+    }
+    if (rc != CUDA_SUCCESS) return rc;
+    CUdeviceptr partial = rem ? a + (size_t)full * 16u : 0;
+    CUdeviceptr hp_last = rem
+        ? g_h_data + (size_t)(last_blocks - 1u) * 16u : 0;
+    void* final_args[] = {
+        &in, &partial, &hp_last, &len, &g_rk, &nonce, &tag, &ok
+    };
+    return graph_add_kernel_node(tail, graph, &previous, 1,
+                                 f_finalize_verify, 1, 1, final_args);
+}
+
+extern "C" int hook_graph_crypto_add_decrypt(
+    void* graph_value, void* pre_host_node_value,
+    void* ciphertext_copy_node_value,
+    hook_graph_crypto_resource_t* resource, uint64_t data_value,
+    uint64_t bytes, const void* host_nonce, const void* host_tag,
+    uint64_t device_ok_value, void** tail_node)
+{
+    if (!graph_value || !pre_host_node_value || !ciphertext_copy_node_value ||
+        !resource || !data_value || !bytes || !host_nonce || !host_tag ||
+        !device_ok_value || !tail_node)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph = (CUgraph)graph_value;
+    CUgraphNode pre = (CUgraphNode)pre_host_node_value;
+    CUgraphNode data_copy = (CUgraphNode)ciphertext_copy_node_value;
+    CUgraphNode nonce_copy = nullptr, tag_copy = nullptr;
+    CUresult rc = graph_add_copy_1d(
+        &nonce_copy, graph, &pre, 1, (CUdeviceptr)resource->nonce_in,
+        (CUdeviceptr)(uintptr_t)host_nonce, 12);
+    if (rc == CUDA_SUCCESS)
+        rc = graph_add_copy_1d(
+            &tag_copy, graph, &pre, 1, (CUdeviceptr)resource->tag_in,
+            (CUdeviceptr)(uintptr_t)host_tag, 16);
+    if (rc != CUDA_SUCCESS) return rc;
+    CUgraphNode dependencies[] = { data_copy, nonce_copy, tag_copy };
+    CUgraphNode verified = nullptr;
+    CUdeviceptr data = (CUdeviceptr)data_value;
+    CUdeviceptr ok = (CUdeviceptr)device_ok_value;
+    rc = graph_add_verify(graph, dependencies, 3, resource, data, bytes,
+                          ok, &verified);
+    if (rc != CUDA_SUCCESS) return rc;
+    uint32_t ctr_start = 2;
+    uint64_t blocks64 = (bytes + 15u) / 16u;
+    if (blocks64 > (uint64_t)UINT32_MAX * 256u)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    unsigned blocks = (unsigned)((blocks64 + 255u) / 256u);
+    CUdeviceptr nonce = (CUdeviceptr)resource->nonce_in;
+    void* ctr_args[] = { &data, &bytes, &g_rk, &nonce, &ctr_start, &ok };
+    CUgraphNode ctr = nullptr;
+    rc = graph_add_kernel_node(&ctr, graph, &verified, 1, f_ctr_if_ok,
+                               blocks, 256, ctr_args);
+    *tail_node = (void*)ctr;
+    return rc;
+}
+
+static CUresult graph_add_tag(
+    CUgraph graph, CUgraphNode dependency,
+    hook_graph_crypto_resource_t* resource, CUdeviceptr data,
+    uint64_t len, CUgraphNode* tail)
+{
+    CUdeviceptr nonce = (CUdeviceptr)resource->nonce_out;
+    CUdeviceptr tag = (CUdeviceptr)resource->tag_out;
+    if (len < SINGLE_WARP_THRESHOLD) {
+        void* args[] = { &data, &len, &g_rk, &nonce, &tag };
+        return graph_add_kernel_node(tail, graph, &dependency, 1,
+                                     f_single_tag, 1, 32, args);
+    }
+    uint32_t chunks = (uint32_t)((len + CHUNK_BYTES - 1u) / CHUNK_BYTES);
+    uint32_t full = (uint32_t)(len / CHUNK_BYTES);
+    uint32_t rem = (uint32_t)(len % CHUNK_BYTES);
+    uint32_t last_blocks = rem ? (rem + 15u) / 16u : 0;
+    uint32_t combine_n = rem ? full : chunks;
+    Layer layers[MAX_LAYERS];
+    int layer_count = plan(combine_n, layers);
+    if (combine_n > 1 && layer_count == 0) return CUDA_ERROR_NOT_SUPPORTED;
+    CUdeviceptr a = (CUdeviceptr)resource->scratch_a;
+    CUdeviceptr b = (CUdeviceptr)resource->scratch_b;
+    void* phase_args[] = { &data, &len, &g_h_data, &a };
+    CUgraphNode previous = nullptr;
+    CUresult rc = graph_add_kernel_node(&previous, graph, &dependency, 1,
+                                        f_phase1, chunks, 32, phase_args);
+    CUdeviceptr in = a, out = b;
+    for (int i = 0; rc == CUDA_SUCCESS && i < layer_count; ++i) {
+        CUdeviceptr hp = g_h_combine + (size_t)i * 32u * 16u;
+        void* combine_args[] = {
+            &in, &layers[i].in, &layers[i].pad, &hp, &out
+        };
+        CUgraphNode next = nullptr;
+        rc = graph_add_kernel_node(&next, graph, &previous, 1, f_combine,
+                                   layers[i].groups, 32, combine_args);
+        previous = next;
+        CUdeviceptr swap = in; in = out; out = swap;
+    }
+    if (rc != CUDA_SUCCESS) return rc;
+    CUdeviceptr partial = rem ? a + (size_t)full * 16u : 0;
+    CUdeviceptr hp_last = rem
+        ? g_h_data + (size_t)(last_blocks - 1u) * 16u : 0;
+    void* final_args[] = {
+        &in, &partial, &hp_last, &len, &g_rk, &nonce, &tag
+    };
+    return graph_add_kernel_node(tail, graph, &previous, 1,
+                                 f_finalize_tag, 1, 1, final_args);
+}
+
+extern "C" int hook_graph_crypto_add_encrypt(
+    void* graph_value, void* dependency_value,
+    hook_graph_crypto_resource_t* resource, uint64_t data_value,
+    uint64_t bytes, const void* host_nonce, void** tail_node)
+{
+    if (!graph_value || !dependency_value || !resource || !data_value ||
+        !bytes || !host_nonce || !tail_node)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUgraph graph = (CUgraph)graph_value;
+    CUgraphNode dependency = (CUgraphNode)dependency_value;
+    CUgraphNode nonce_copy = nullptr;
+    CUresult rc = graph_add_copy_1d(
+        &nonce_copy, graph, nullptr, 0,
+        (CUdeviceptr)resource->nonce_out,
+        (CUdeviceptr)(uintptr_t)host_nonce, 12);
+    if (rc != CUDA_SUCCESS) return rc;
+    CUdeviceptr data = (CUdeviceptr)data_value;
+    CUdeviceptr nonce = (CUdeviceptr)resource->nonce_out;
+    uint32_t ctr_start = 2;
+    uint64_t blocks64 = (bytes + 15u) / 16u;
+    if (blocks64 > (uint64_t)UINT32_MAX * 256u)
+        return CUDA_ERROR_NOT_SUPPORTED;
+    unsigned blocks = (unsigned)((blocks64 + 255u) / 256u);
+    void* ctr_args[] = { &data, &bytes, &g_rk, &nonce, &ctr_start };
+    CUgraphNode ctr_dependencies[] = { dependency, nonce_copy };
+    CUgraphNode ctr = nullptr;
+    rc = graph_add_kernel_node(&ctr, graph, ctr_dependencies, 2, f_ctr,
+                               blocks, 256, ctr_args);
+    if (rc != CUDA_SUCCESS) return rc;
+    CUgraphNode tag_tail = nullptr;
+    rc = graph_add_tag(graph, ctr, resource, data, bytes, &tag_tail);
+    *tail_node = (void*)tag_tail;
+    return rc;
+}
+
+extern "C" int hook_graph_crypto_add_condition_gate(
+    void* graph_value, void* const* dependencies_value,
+    size_t dependency_count, uint64_t device_ok_value,
+    uint32_t ok_count, uint64_t conditional_handle_value,
+    void** gate_node)
+{
+    if (!graph_value || !dependencies_value || !dependency_count ||
+        !device_ok_value || !ok_count || !conditional_handle_value ||
+        !gate_node)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUdeviceptr ok = (CUdeviceptr)device_ok_value;
+    CUgraphConditionalHandle handle =
+        (CUgraphConditionalHandle)conditional_handle_value;
+    void* args[] = { &ok, &ok_count, &handle };
+    CUgraphNode node = nullptr;
+    CUresult rc = graph_add_kernel_node(
+        &node, (CUgraph)graph_value,
+        (const CUgraphNode*)dependencies_value, dependency_count,
+        f_graph_condition, 1, 1, args);
+    *gate_node = (void*)node;
     return rc;
 }
 

@@ -770,6 +770,27 @@ void hook_dump_summary_to(FILE* out, const char* reason)
         (unsigned long)g_hook_stats.graph_copy_rejected,
         (unsigned long)g_hook_stats.graph_copy_exec_updates_rejected);
 
+    fprintf(out,
+        "  [GRAPH UVA]\n"
+        "    scan                : nodes=%lu pointer_args=%lu unscannable=%lu\n"
+        "    hits                : mapped=%lu managed=%lu host_vmm=%lu attr=%lu reservations=%lu\n"
+        "    lifecycle           : exec_plans=%lu first_replays=%lu node_sets=%lu exec_sets=%lu exec_updates=%lu\n"
+        "    fail-closed reject  : %lu\n",
+        (unsigned long)g_hook_stats.graph_uva_nodes_scanned,
+        (unsigned long)g_hook_stats.graph_uva_args_examined,
+        (unsigned long)g_hook_stats.graph_uva_unscannable,
+        (unsigned long)g_hook_stats.graph_uva_mapped_hits,
+        (unsigned long)g_hook_stats.graph_uva_managed_hits,
+        (unsigned long)g_hook_stats.graph_uva_host_vmm_hits,
+        (unsigned long)g_hook_stats.graph_uva_attr_hits,
+        (unsigned long)g_hook_stats.graph_uva_reservations,
+        (unsigned long)g_hook_stats.graph_uva_exec_plans,
+        (unsigned long)g_hook_stats.graph_uva_first_replays,
+        (unsigned long)g_hook_stats.graph_uva_node_sets,
+        (unsigned long)g_hook_stats.graph_uva_exec_sets,
+        (unsigned long)g_hook_stats.graph_uva_exec_updates,
+        (unsigned long)g_hook_stats.graph_uva_rejected);
+
     static const char* copy_bucket_names[4] = {
         "<=4KiB", "<=1MiB", "<=16MiB", ">16MiB"
     };

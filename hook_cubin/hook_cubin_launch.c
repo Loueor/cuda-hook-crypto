@@ -49,6 +49,10 @@
 // the first encrypted-kernel launch.  Keep this independent of LOG_LEVEL so
 // the last completed CUDA call is always visible in a killed/timeout process.
 static int g_decrypt_trace = -1;
+// Runtime Graph APIs enter these Driver wrappers while the outer hook guard
+// may already be set.  A separate guard prevents recursive Graph handling
+// without accidentally bypassing lifecycle protection.
+static __thread unsigned int g_graph_lifecycle_depth;
 static int decrypt_trace_enabled(void)
 {
     if (g_decrypt_trace < 0) {
@@ -1496,8 +1500,8 @@ CUresult HOOK_cuGraphInstantiate(CUgraphExec* exec, CUgraph graph,
                                   CUgraphNode* err_node, char* log, size_t log_size)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiate);
-    if (g_hook_cfg.passthrough || g_in_hook ||
-        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
+    if (g_hook_cfg.passthrough || g_graph_lifecycle_depth ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_lifecycle_enabled())
         || !real_cuGraphInstantiate) {
         return real_cuGraphInstantiate
              ? real_cuGraphInstantiate(exec, graph, err_node, log, log_size)
@@ -1506,12 +1510,18 @@ CUresult HOOK_cuGraphInstantiate(CUgraphExec* exec, CUgraph graph,
     hook_graph_copy_prepare_t* copy_prep = NULL;
     CUresult prep_rc = hook_graph_copy_prepare(graph, 0, &copy_prep);
     if (prep_rc != 0) return prep_rc;
+    CUgraph instantiate_graph =
+        hook_graph_copy_instantiate_graph(copy_prep, graph);
+    ++g_graph_lifecycle_depth;
+    int previous_in_hook = g_in_hook;
     g_in_hook = 1;
-    CUresult r = real_cuGraphInstantiate(exec, graph, err_node, log, log_size);
-    g_in_hook = 0;
+    CUresult r = real_cuGraphInstantiate(exec, instantiate_graph,
+                                         err_node, log, log_size);
+    g_in_hook = previous_in_hook;
     r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
     if (r != 0 && exec) *exec = NULL;
     if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
+    --g_graph_lifecycle_depth;
     return r;
 }
 
@@ -1519,8 +1529,8 @@ CUresult HOOK_cuGraphInstantiateWithFlags(CUgraphExec* exec, CUgraph graph,
                                             uint64_t flags)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiateWithFlags);
-    if (g_hook_cfg.passthrough || g_in_hook ||
-        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
+    if (g_hook_cfg.passthrough || g_graph_lifecycle_depth ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_lifecycle_enabled())
         || !real_cuGraphInstantiateWithFlags) {
         return real_cuGraphInstantiateWithFlags
              ? real_cuGraphInstantiateWithFlags(exec, graph, flags)
@@ -1529,12 +1539,17 @@ CUresult HOOK_cuGraphInstantiateWithFlags(CUgraphExec* exec, CUgraph graph,
     hook_graph_copy_prepare_t* copy_prep = NULL;
     CUresult prep_rc = hook_graph_copy_prepare(graph, flags, &copy_prep);
     if (prep_rc != 0) return prep_rc;
+    CUgraph instantiate_graph =
+        hook_graph_copy_instantiate_graph(copy_prep, graph);
+    ++g_graph_lifecycle_depth;
+    int previous_in_hook = g_in_hook;
     g_in_hook = 1;
-    CUresult r = real_cuGraphInstantiateWithFlags(exec, graph, flags);
-    g_in_hook = 0;
+    CUresult r = real_cuGraphInstantiateWithFlags(exec, instantiate_graph, flags);
+    g_in_hook = previous_in_hook;
     r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
     if (r != 0 && exec) *exec = NULL;
     if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
+    --g_graph_lifecycle_depth;
     return r;
 }
 
@@ -1542,8 +1557,8 @@ CUresult HOOK_cuGraphInstantiateWithParams(CUgraphExec* exec, CUgraph graph,
                                             void* params)
 {
     HOOK_API_HIT(HOOK_API_cuGraphInstantiateWithParams);
-    if (g_hook_cfg.passthrough || g_in_hook ||
-        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
+    if (g_hook_cfg.passthrough || g_graph_lifecycle_depth ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_lifecycle_enabled())
         || !real_cuGraphInstantiateWithParams) {
         return real_cuGraphInstantiateWithParams
              ? real_cuGraphInstantiateWithParams(exec, graph, params)
@@ -1554,12 +1569,18 @@ CUresult HOOK_cuGraphInstantiateWithParams(CUgraphExec* exec, CUgraph graph,
     CUresult prep_rc = hook_graph_copy_prepare(
         graph, instantiate_flags, &copy_prep);
     if (prep_rc != 0) return prep_rc;
+    CUgraph instantiate_graph =
+        hook_graph_copy_instantiate_graph(copy_prep, graph);
+    ++g_graph_lifecycle_depth;
+    int previous_in_hook = g_in_hook;
     g_in_hook = 1;
-    CUresult r = real_cuGraphInstantiateWithParams(exec, graph, params);
-    g_in_hook = 0;
+    CUresult r = real_cuGraphInstantiateWithParams(exec, instantiate_graph,
+                                                   params);
+    g_in_hook = previous_in_hook;
     r = hook_graph_copy_finish(copy_prep, r, r == 0 && exec ? *exec : NULL);
     if (r != 0 && exec) *exec = NULL;
     if (r == 0 && g_hook_cfg.enable_cubin) graph_decrypt_all_kernels(graph);
+    --g_graph_lifecycle_depth;
     return r;
 }
 
@@ -1582,16 +1603,20 @@ CUresult HOOK_cuGraphInstantiateWithParams(CUgraphExec* exec, CUgraph graph,
 CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
 {
     HOOK_API_HIT(HOOK_API_cuGraphLaunch);
-    if (g_hook_cfg.passthrough || g_in_hook ||
-        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
+    if (g_hook_cfg.passthrough || g_graph_lifecycle_depth ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_lifecycle_enabled())
         || !real_cuGraphLaunch) {
         return real_cuGraphLaunch
              ? real_cuGraphLaunch(exec, stream)
              : (CUresult)-1;
     }
 
+    ++g_graph_lifecycle_depth;
     CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 0);
-    if (copy_rc != 0) return copy_rc;
+    if (copy_rc != 0) {
+        --g_graph_lifecycle_depth;
+        return copy_rc;
+    }
 
     // 用一个静态原子计数区分"首次/后续"(仅用于日志降噪, 非精确 per-exec)。
     static uint64_t g_graph_launch_count = 0;
@@ -1608,7 +1633,9 @@ CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
     }
 
     CUresult launch_rc = real_cuGraphLaunch(exec, stream);
-    return hook_graph_copy_after_launch(exec, stream, 0, launch_rc);
+    CUresult result = hook_graph_copy_after_launch(exec, stream, 0, launch_rc);
+    --g_graph_lifecycle_depth;
+    return result;
 }
 
 
@@ -1781,17 +1808,23 @@ CUresult HOOK_cuLaunchCooperativeKernel_ptsz(CUfunction f,
 CUresult HOOK_cuGraphLaunch_ptsz(CUgraphExec exec, CUstream stream)
 {
     HOOK_API_HIT(HOOK_API_cuGraphLaunch);
-    if (g_hook_cfg.passthrough || g_in_hook ||
-        (!g_hook_cfg.enable_cubin && !hook_graph_copy_enabled())
+    if (g_hook_cfg.passthrough || g_graph_lifecycle_depth ||
+        (!g_hook_cfg.enable_cubin && !hook_graph_lifecycle_enabled())
         || !real_cuGraphLaunch_ptsz) {
         return real_cuGraphLaunch_ptsz
              ? real_cuGraphLaunch_ptsz(exec, stream)
              : (CUresult)-1;
     }
+    ++g_graph_lifecycle_depth;
     CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 1);
-    if (copy_rc != 0) return copy_rc;
+    if (copy_rc != 0) {
+        --g_graph_lifecycle_depth;
+        return copy_rc;
+    }
     CUresult launch_rc = real_cuGraphLaunch_ptsz(exec, stream);
-    return hook_graph_copy_after_launch(exec, stream, 1, launch_rc);
+    CUresult result = hook_graph_copy_after_launch(exec, stream, 1, launch_rc);
+    --g_graph_lifecycle_depth;
+    return result;
 }
 
 
