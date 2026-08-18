@@ -213,6 +213,42 @@ Managed 仍缺少 migration/ownership 语义。HOST-backed VMM 的 CUDA VA 不�
 launch=600；exec-set/exec-update 引入 mapped pointer=801；direct/capture Graph memcpy 旧 probe
 仍分别通过 3 replay（direct 还通过参数更新）。
 
+### protected Graph 的重叠 launch：当前设计和优化方向
+
+普通纯 GPU Graph 不会因为本模块而统一禁止重叠。只有建立了 protected copy plan 或
+Graph-native mapped shadow plan 的同一个 `CUgraphExec` 才受保护状态机约束。普通 Graph
+能否安全并发仍由应用自己的 device buffer 读写关系、stream 依赖和 CUDA Graph 规则决定。
+
+当前 Graph-native plan 为每个 exec 持久保存一套共享资源：private device shadow `T`、
+`cipher_in/cipher_out`、nonce/tag、认证状态和 host write-back staging。若同一 exec 的 replay A
+尚未完成，replay B 就会覆盖同一套资源，可能形成密文与 tag 错配、`T` 数据竞争、错误结果
+写回甚至非法访问。因此当前在第二次 `cuGraphLaunch` 提交前返回
+`CUDA_ERROR_NOT_READY(600)`；这是主动 fail-closed，不是等待程序实际崩溃。
+
+即使业务 kernel 实际只读，当前仍按 `UNKNOWN=RW` 处理并拒绝同一 protected exec 重叠，
+因为 Hook 尚不能仅凭参数类型证明只读，而且每次 replay 的 CPU 输入也可能不同。只有同时
+证明 kernel 对该 allocation 为 READ-only、host 版本在所有 in-flight replay 期间不改变、
+Graph 其余输出不存在竞争，才可以安全共享一个 immutable `T`。
+
+通用并发优化不应让多个 replay 共享当前 plan，而应采用 per-replay 独占资源：
+
+```text
+logical protected graph
+  -> exec copy 0 + shadow/staging slot 0
+  -> exec copy 1 + shadow/staging slot 1
+  -> exec copy 2 + shadow/staging slot 2
+```
+
+每次 launch 从池中取得一个空闲 exec/slot，完成事件确认 GPU/DMA 不再访问后归还。因为已
+实例化 Graph node 的 pointer 基本固定，优先方案是预先构造多个 `CUgraphExec` 副本，各自
+绑定独立 `T/cipher/nonce/tag/status`；不能只切换 staging slot 而保留指向旧 slot 的 Graph
+参数。后续应提供 `grow` 和 `fail` 两种耗尽策略、per-context 所有权、generation 防 ABA、
+异常 completion quarantine，以及并发压力和 tag-mixup 负向测试。
+
+可选的 READ-only 快速路径必须依赖可信策略表，身份至少绑定 module hash、kernel name、
+参数序号和 allocation kind；身份不匹配或没有静态/源码证据时退回 `UNKNOWN=RW`。该优化
+只减少不必要的 output encrypt/DtoH/write-back，不能在 CPU 输入版本发生变化时复用旧 `T`。
+
 ## 模型回归
 
 目录：

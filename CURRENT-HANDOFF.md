@@ -143,6 +143,17 @@ SGLang: Graph kernel nodes=1468, pointer candidates=2451, unscannable=0
 9. **仍需验证/实现**：child Graph direct-UVA、多个 allocation/offset、多 stream、context
    destroy/error quarantine、Graph-native 性能，以及 HOST VMM creation-time virtualization。
 
+### Protected Graph 并发边界
+
+同一 Graph-native protected exec 当前只有一套 persistent `T/cipher/nonce/tag/status/write-back`
+资源，因此重叠 replay 会在第二次 launch 返回 600。普通无 protected plan 的纯 GPU Graph
+不会被这条规则统一拒绝。UNKNOWN 仍按 RW；不能因观察上“像只读”就放宽。
+
+未来通用方案是预建多个 `CUgraphExec` 副本并分别绑定独立 per-replay slot，再以 completion
+event 回收；需要 per-context manager、generation 防 ABA、grow/fail 耗尽策略和异常
+quarantine。只读快速路径必须以 module hash + kernel name + arg index + allocation kind 的
+可信策略身份为前提，并且 host 数据版本在全部 in-flight replay 期间稳定。
+
 最新构建 SHA-256：`df9010f01508619d64f6cec459d7d1f6abd1f4c440d4e5b8bb6ae97bfd30b2a6`。
 Llama-3.1-8B-AWQ 的 vLLM/SGLang Graph 回归均完成 15 顺序、长 prompt、4 并发；显式
 `HOOK_UVA_LAUNCH_SCAN=1` 时分别扫描 2215/2030 个 Graph kernel node、11253/3826 个

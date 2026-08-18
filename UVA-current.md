@@ -799,3 +799,16 @@ Probe：3 次 replay 在每次修改 host 输入后得到 42/52/62；输入、�
 
 当前构建：`build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so`，SHA-256
 `df9010f01508619d64f6cec459d7d1f6abd1f4c440d4e5b8bb6ae97bfd30b2a6`；noreg ELF 检查通过。
+
+### Graph-native 并发语义
+
+当前每个 protected `CUgraphExec` 只有一套 persistent shadow/staging。第一次 replay 未完成
+时再次 launch 同一 exec，会在提交前返回 600，防止两个 replay 竞争 `T`、ciphertext、
+nonce/tag、认证状态和 write-back buffer。没有 protected plan 的普通纯 GPU Graph 不受这条
+限制；其并发正确性仍由应用自己的读写依赖决定。
+
+当前对未知 kernel 参数采用 `UNKNOWN=RW`，所以即使 kernel 实际只读也不会自动放宽。
+未来分两级优化：可信 READ-only 策略允许版本稳定时共享 immutable shadow；通用并发使用
+多个预实例化 exec，每个绑定独立 per-replay shadow slot，并通过 completion event、generation、
+per-context manager 和 quarantine 管理生命周期。不能只从 pool 借不同 buffer，因为 Graph
+node 中记录的 pointer 仍指向实例化时绑定的旧 slot。
