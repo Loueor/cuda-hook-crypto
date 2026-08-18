@@ -68,7 +68,7 @@ The figure below is generated from the tracked benchmark CSV. It compares:
    cryptographic protection is disabled.
 3. **Hook / AES-GCM On** — the protected path is fully active.
 
-![CUDA API throughput across three hook modes](docs/assets/api-throughput-64mib.svg)
+![Payload-size throughput and protected-stage composition](docs/assets/payload-size-stage-breakdown.svg)
 
 ### Headline results
 
@@ -86,6 +86,15 @@ RTX 4080 SUPER 16 GiB, Driver 595.84, 64 MiB payload, median of three rounds:
 
 Key observations:
 
+- Payload size materially changes effective throughput. HtoD protection rises from
+  0.030 GiB/s at 4 KiB to 3.782 GiB/s at 64 MiB as fixed launch/authentication costs
+  are amortized; native HtoD plateaus near 22.3 GiB/s from 16 MiB onward.
+- The bottleneck also changes with size. At 4 KiB, GPU authentication/decryption is
+  79% of profiled HtoD stage time; at 64 MiB, CPU AES-GCM is 48%, GPU authentication/
+  decryption 34%, and PCIe ciphertext transfer 17%.
+- DtoH changes even more: GPU AES-GCM is 94% of the 4 KiB profile, while at 64 MiB
+  host commit is 34%, CPU authentication/decryption 29%, GPU AES-GCM 25%, and PCIe
+  12%.
 - Loading the Hook with protection disabled changes large-copy throughput by less
   than 0.1%; the dominant protected cost is the authenticated-encryption pipeline,
   not symbol dispatch.
@@ -100,15 +109,24 @@ Full methodology, size scaling, stage timing, completion latency, and all result
 
 - [Benchmark report](api-throughput-20260819.md)
 - [Machine-readable summary](results/api-throughput-20260819-summary.csv)
+- [Instrumented stage timing](results/api-stage-timing-20260819.csv)
 - [Reproducible plot script](tools/plot_api_throughput.py)
+
+The broader 64 MiB comparison across 23 copy, Graph, 2D/3D, and mapped-UVA paths is
+kept as a secondary figure: [full API comparison](docs/assets/api-throughput-64mib.svg).
 
 Regenerate the figure:
 
 ```bash
 python3 tools/plot_api_throughput.py \
   --csv results/api-throughput-20260819-summary.csv \
+  --stage-csv results/api-stage-timing-20260819.csv \
   --output-dir docs/assets
 ```
+
+The lower panels use a separate instrumented protected run with 51–52 samples per
+payload size. Percentages are normalized within the measured stage sum; they are not
+estimated from throughput and are not substituted for the end-to-end latency above.
 
 > [!NOTE]
 > Benchmark runs used `CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1` to exclude the long

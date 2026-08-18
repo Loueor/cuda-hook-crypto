@@ -88,25 +88,39 @@ Graph memcpy 与普通 protected copy 基本同量级，说明 persistent Graph 
 Graph direct-UVA 需要每次 replay 完成 host encrypt、HtoD、GPU verify/decrypt、应用 kernel、GPU
 encrypt、DtoH、CPU auth/commit，因此约为原生 mapped direct access 的十分之一。
 
-## 5. 64 MiB stage timing
+## 5. 不同大小的 stage timing 与占比
 
-| HtoD stage | ms |
-| --- | ---: |
-| host stage | 0.222 |
-| CPU encrypt | 8.019 |
-| PCIe ciphertext copy | 2.834 |
-| GPU decrypt/auth | 5.699 |
+以下数据来自单独的 instrumented protected run，每个大小 51--52 个样本。它与端到端吞吐
+实验使用相同实现，但 stage 计时本身会引入测量开销，因此表中 `sum` 是各阶段测量值之和，
+不能替代前述端到端 API latency。占比是在同一大小的 stage sum 内归一化得到，不是根据
+吞吐量推算。
 
-| DtoH stage | ms |
-| --- | ---: |
-| GPU stage | 0.016 |
-| GPU encrypt/auth | 5.781 |
-| PCIe ciphertext copy | 2.698 |
-| CPU decrypt/auth | 6.836 |
-| host commit | 8.070 |
+### HtoD
 
-HtoD 下一优化点是 CPU encrypt 与 GPU decrypt/auth 的 overlap；DtoH 最大单项是 host commit，
-其次为 CPU auth/decrypt 和 GPU encrypt。
+| 大小 | host stage | CPU encrypt | PCIe ciphertext | GPU decrypt/auth | stage sum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 0.023751 ms (14.9%) | 0.002930 ms (1.8%) | 0.006431 ms (4.0%) | 0.126037 ms (79.2%) | 0.159149 ms |
+| 1 MiB | 0.000103 ms (0.0%) | 0.214234 ms (25.2%) | 0.367645 ms (43.2%) | 0.268392 ms (31.6%) | 0.850374 ms |
+| 16 MiB | 0.055730 ms (1.0%) | 3.042430 ms (56.5%) | 0.761821 ms (14.2%) | 1.521301 ms (28.3%) | 5.381282 ms |
+| 64 MiB | 0.222322 ms (1.3%) | 8.018935 ms (47.8%) | 2.834217 ms (16.9%) | 5.699432 ms (34.0%) | 16.774906 ms |
+
+4 KiB 主要是 GPU kernel launch/认证解密的固定成本；1 MiB 时 PCIe 在 instrumented sum 中
+占 43.2%；16--64 MiB 后 CPU AES-GCM 成为最大阶段。HtoD 下一优化点是 CPU encrypt、PCIe
+copy 与 GPU decrypt/auth 的流水化重叠。
+
+### DtoH
+
+| 大小 | GPU stage | GPU encrypt/auth | host pool | PCIe ciphertext | CPU decrypt/auth | host commit | stage sum |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 0.001942 ms (1.5%) | 0.122431 ms (94.0%) | 0.000047 ms (0.0%) | 0.003755 ms (2.9%) | 0.001954 ms (1.5%) | 0.000157 ms (0.1%) | 0.130286 ms |
+| 1 MiB | 0.002650 ms (0.4%) | 0.431155 ms (68.2%) | 0.000081 ms (0.0%) | 0.056732 ms (9.0%) | 0.105044 ms (16.6%) | 0.036151 ms (5.7%) | 0.631813 ms |
+| 16 MiB | 0.014411 ms (0.3%) | 1.484896 ms (28.8%) | 0.000105 ms (0.0%) | 1.026308 ms (19.9%) | 1.637518 ms (31.7%) | 0.995047 ms (19.3%) | 5.158285 ms |
+| 64 MiB | 0.016357 ms (0.1%) | 5.781011 ms (24.7%) | 0.000222 ms (0.0%) | 2.698137 ms (11.5%) | 6.836418 ms (29.2%) | 8.069835 ms (34.5%) | 23.401980 ms |
+
+DtoH 的瓶颈随大小发生明显迁移：4 KiB 几乎完全由 GPU encrypt/auth 固定成本控制；16 MiB
+时 GPU encrypt、PCIe、CPU decrypt 和 commit 已经共同占据主要时间；64 MiB 时 host commit
+成为最大单项，其次是 CPU auth/decrypt 和 GPU encrypt。这里需要先优化认证成功后的 host
+commit，再评估更深的跨阶段流水化。
 
 ## 6. completion API 空路径延迟
 

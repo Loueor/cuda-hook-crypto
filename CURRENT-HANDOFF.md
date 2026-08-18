@@ -229,6 +229,13 @@ auto 配置的完整性覆盖和性能直接等同。
 通用 copy、2D/3D、Graph memcpy 和 direct mapped-UVA，共 23 类路径。SVG 用于 README 无损
 展示，PNG 用于外部文档。图表只做数据呈现，没有修改生产 Hook 或构建 SHA。
 
+根据后续审阅，README 主图已改为同时表达 payload size 与 stage 构成：上半部分比较
+4 KiB/1 MiB/16 MiB/64 MiB 的 no-hook、protection-off、protected HtoD/DtoH 吞吐；下半部分
+使用 100% stacked bar 展示 HtoD/DtoH 各阶段占比变化，并在柱顶给出 instrumented stage
+sum。新增 `results/api-stage-timing-20260819.csv` 保存 51--52 样本/大小的实测 stage 数据，
+`api-throughput-64mib.svg` 保留为 23 类 API 的次级横向图。stage profile 与端到端吞吐是
+两个独立 run，不能用 stage sum 替代 API latency。
+
 ## 12. 本文件维护规则
 
 任何代理完成以下任一事项后，必须在结束当前任务前更新本文件：
