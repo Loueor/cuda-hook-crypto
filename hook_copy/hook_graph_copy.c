@@ -21,10 +21,12 @@
 
 #if defined(__GNUC__)
 #pragma weak hook_graph_native_prepare_mapped
+#pragma weak hook_graph_native_attach_exec
 #pragma weak hook_graph_native_destroy
 #pragma weak hook_graph_native_before_launch
 #pragma weak hook_graph_native_after_launch
 #pragma weak hook_graph_native_complete_stream
+#pragma weak hook_graph_native_complete_context
 #pragma weak hook_graph_native_is_in_flight
 #endif
 
@@ -759,6 +761,25 @@ CUresult hook_graph_copy_finish(hook_graph_copy_prepare_t* prep,
     }
     if (result == 0 && exec &&
         (prep->protected_count || prep->uva_count)) {
+        if (prep->native_plan) {
+            if (!hook_graph_native_attach_exec) {
+                LOG_E("native Graph exec pool helper unavailable; fail-closed");
+                if (real_exec_destroy) (void)real_exec_destroy(exec);
+                result = GC_ERROR_NOT_SUPPORTED;
+            } else {
+                CUresult attach_rc = (CUresult)hook_graph_native_attach_exec(
+                    prep->native_plan, exec);
+                if (attach_rc != 0) {
+                    LOG_E("cannot instantiate native Graph exec pool rc=%d; fail-closed",
+                          attach_rc);
+                    if (real_exec_destroy) (void)real_exec_destroy(exec);
+                    result = attach_rc;
+                }
+            }
+        }
+    }
+    if (result == 0 && exec &&
+        (prep->protected_count || prep->uva_count)) {
         gc_exec_plan_t* plan = (gc_exec_plan_t*)calloc(1, sizeof(*plan));
         if (!plan) {
             LOG_E("cannot publish Graph copy plan after instantiate; destroying exec fail-closed");
@@ -827,8 +848,10 @@ static void gc_abort_launch(gc_exec_plan_t* plan, CUstream stream)
 }
 
 CUresult hook_graph_copy_before_launch(CUgraphExec exec, CUstream stream,
-                                       int per_thread)
+                                       int per_thread,
+                                       CUgraphExec* selected_exec)
 {
+    if (selected_exec) *selected_exec = exec;
     if (!hook_graph_lifecycle_enabled()) return 0;
     pthread_mutex_lock(&g_gc_lock);
     gc_exec_plan_t* plan = gc_find_plan_locked(exec);
@@ -857,8 +880,11 @@ CUresult hook_graph_copy_before_launch(CUgraphExec exec, CUstream stream,
     }
     if (plan->native_plan) {
         if (!hook_graph_native_before_launch) return GC_ERROR_NOT_SUPPORTED;
+        void* actual_exec = NULL;
         CUresult native_rc = (CUresult)hook_graph_native_before_launch(
-            plan->native_plan, stream, per_thread);
+            plan->native_plan, stream, per_thread, &actual_exec);
+        if (native_rc == 0 && selected_exec)
+            *selected_exec = (CUgraphExec)actual_exec;
         if (native_rc == 0)
             __atomic_fetch_add(&g_gc_launches, 1, __ATOMIC_RELAXED);
         return native_rc;
@@ -890,7 +916,9 @@ CUresult hook_graph_copy_before_launch(CUgraphExec exec, CUstream stream,
     return 0;
 }
 
-CUresult hook_graph_copy_after_launch(CUgraphExec exec, CUstream stream,
+CUresult hook_graph_copy_after_launch(CUgraphExec exec,
+                                      CUgraphExec selected_exec,
+                                      CUstream stream,
                                       int per_thread, CUresult graph_rc)
 {
     pthread_mutex_lock(&g_gc_lock);
@@ -899,7 +927,8 @@ CUresult hook_graph_copy_after_launch(CUgraphExec exec, CUstream stream,
     if (!plan) return graph_rc;
     if (plan->native_plan) {
         if (hook_graph_native_after_launch)
-            hook_graph_native_after_launch(plan->native_plan, graph_rc);
+            hook_graph_native_after_launch(plan->native_plan, selected_exec,
+                                           graph_rc);
         return graph_rc;
     }
     if (!plan->protected_count) return graph_rc;
@@ -941,6 +970,52 @@ CUresult hook_graph_copy_complete_stream(CUcontext context, CUstream stream,
     }
     pthread_mutex_unlock(&g_gc_lock);
     return first;
+}
+
+CUresult hook_graph_copy_complete_context(CUcontext context)
+{
+    if (!context || !hook_graph_native_complete_context) return 0;
+    CUresult first = 0;
+    pthread_mutex_lock(&g_gc_lock);
+    for (gc_exec_plan_t* plan = g_gc_plans; plan; plan = plan->next) {
+        if (!plan->native_plan || plan->context != context) continue;
+        CUresult rc = (CUresult)hook_graph_native_complete_context(
+            plan->native_plan);
+        if (first == 0 && rc != 0) first = rc;
+    }
+    pthread_mutex_unlock(&g_gc_lock);
+    return first;
+}
+
+void hook_graph_copy_release_context(CUcontext context)
+{
+    if (!context) return;
+    gc_exec_plan_t* detached = NULL;
+    pthread_mutex_lock(&g_gc_lock);
+    gc_exec_plan_t** link = &g_gc_plans;
+    while (*link) {
+        gc_exec_plan_t* plan = *link;
+        if (plan->context != context) {
+            link = &plan->next;
+            continue;
+        }
+        *link = plan->next;
+        plan->next = detached;
+        detached = plan;
+    }
+    pthread_mutex_unlock(&g_gc_lock);
+
+    while (detached) {
+        gc_exec_plan_t* next = detached->next;
+        if (detached->exec && real_exec_destroy)
+            (void)real_exec_destroy(detached->exec);
+        if (detached->native_plan && hook_graph_native_destroy)
+            hook_graph_native_destroy(detached->native_plan);
+        gc_free_entries(detached->entries);
+        gc_free_uva_entries(detached->uva_entries);
+        free(detached);
+        detached = next;
+    }
 }
 
 static CUresult gc_scan_kernel_params_temp(CUgraphNode node,

@@ -812,3 +812,15 @@ nonce/tag、认证状态和 write-back buffer。没有 protected plan 的普通�
 多个预实例化 exec，每个绑定独立 per-replay shadow slot，并通过 completion event、generation、
 per-context manager 和 quarantine 管理生命周期。不能只从 pool 借不同 buffer，因为 Graph
 node 中记录的 pointer 仍指向实例化时绑定的旧 slot。
+# 2026-08-19 Graph direct-UVA 异步/context/multi-exec 更新
+
+最新实现已补齐 Graph-native mapped-pinned shadow 的五项闭环：认证失败可经 stream、event、
+context synchronize/query 返回；确定性的 `host_pre_ok` conditional gate；按 `CUcontext` 独立的
+crypto module/key/stream/pool；multi-allocation/offset/multi-stream/异常销毁测试；以及默认 4、
+可配置 2--4 个独立 native exec/shadow slot。slot 耗尽返回 600，不复用 in-flight staging。
+
+新发布 noreg SHA-256：
+`7008fe53829ce3427751ffff3ee086dfc3fc29d5a1e16a85cc6626dafc09167a`。
+完整设计、测试矩阵、真实 vLLM/SGLang 回归和剩余边界见
+`graph-uva-async-context-multiexec-20260819.md`。后文较早的“单一 persistent slot / overlap 一律
+600 / 任意 custom context 尚不支持”等描述均属于更新前状态，以本节和专题文档为准。

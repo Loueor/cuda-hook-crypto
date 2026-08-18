@@ -50,3 +50,18 @@ Graph 组不只是配置成功：vLLM 日志完成 PIECEWISE/FULL capture，SGLa
 
 - `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-default-pool-20260818`
 - `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/engine-matrix-pool-negative-20260818`（显式 hard=1024 MiB 的预期失败）
+# 2026-08-19 Graph direct-UVA 五项修改后的回归
+
+使用新产物 SHA-256
+`7008fe53829ce3427751ffff3ee086dfc3fc29d5a1e16a85cc6626dafc09167a`，对
+`R1-Distill-Qwen-7B-AWQ` Graph 模式再次运行完整客户端工作负载：
+
+| 引擎 | 15 顺序/长 prompt/4 并发 | Graph instantiate/launch | async submitted/completed | failure/fallback |
+| --- | --- | --- | --- | --- |
+| vLLM 0.26 | 全部成功 | 119/797 | 4302/4302 | 0 |
+| SGLang 0.5.16 | 全部成功 | 3/793 | 2774/2774 | 0 |
+
+新增的 stream/event/context completion hook、context destroy cleanup 和 multi-exec support 没有
+破坏框架 Graph 生命周期。结果位于
+`/home/guanghui/cuda13-migration/hook-observe-dev-20260804/five-items-regression-20260819/`。
+本轮框架 workload 仍未命中 Graph direct-UVA；2--4 shadow slot 由专项 probe 验证。

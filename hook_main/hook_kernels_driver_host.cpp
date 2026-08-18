@@ -18,6 +18,7 @@ extern "C" int cukex_derive_key(uint8_t out_key[16], void** out_aes_key_d);
 extern "C" void hook_copy_device_pool_stat(int event, uint64_t bytes,
                                              uint64_t slots);
 extern "C" int hook_copy_context_first_error(void* context);
+extern "C" void* hook_resolve_cuda_symbol(const char* name);
 
 static constexpr uint32_t CHUNK_BYTES = 64u * 16u;
 static constexpr int MAX_LAYERS = 6;
@@ -27,25 +28,58 @@ static constexpr uint32_t PATCH_CAP = 32;
 
 static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_host_key[16];
-static int g_initialized = 0;
-static CUcontext g_init_ctx = nullptr;
-static CUstream g_decrypt_stream = nullptr;
-static CUmodule g_module = nullptr;
-static CUdeviceptr g_rk = 0;
-static CUdeviceptr g_h_data = 0;
-static CUdeviceptr g_h_combine = 0;
+static int g_host_key_ready = 0;
 
-static CUfunction f_init = nullptr;
-static CUfunction f_revert = nullptr;
-static CUfunction f_ctr = nullptr;
-static CUfunction f_ctr_if_ok = nullptr;
-static CUfunction f_phase1 = nullptr;
-static CUfunction f_combine = nullptr;
-static CUfunction f_finalize_verify = nullptr;
-static CUfunction f_single_verify = nullptr;
-static CUfunction f_finalize_tag = nullptr;
-static CUfunction f_single_tag = nullptr;
-static CUfunction f_graph_condition = nullptr;
+struct CryptoContext {
+    CUcontext context = nullptr;
+    CUdevice device = 0;
+    CUstream decrypt_stream = nullptr;
+    CUmodule module = nullptr;
+    CUdeviceptr rk = 0;
+    CUdeviceptr h_data = 0;
+    CUdeviceptr h_combine = 0;
+    CUfunction init = nullptr;
+    CUfunction revert = nullptr;
+    CUfunction ctr = nullptr;
+    CUfunction ctr_if_ok = nullptr;
+    CUfunction phase1 = nullptr;
+    CUfunction combine = nullptr;
+    CUfunction finalize_verify = nullptr;
+    CUfunction single_verify = nullptr;
+    CUfunction finalize_tag = nullptr;
+    CUfunction single_tag = nullptr;
+    CUfunction graph_condition = nullptr;
+    CUdeviceptr pool_nonce = 0;
+    CUdeviceptr pool_tag = 0;
+    CUdeviceptr pool_patched = 0;
+    CUevent pool_events[POOL_SLOTS]{};
+    std::atomic<uint32_t> pool_next{0};
+    int pool_ready = 0;
+    int initialized = 0;
+    CryptoContext* next = nullptr;
+};
+
+static CryptoContext* g_crypto_contexts = nullptr;
+static thread_local CryptoContext* t_crypto = nullptr;
+
+#define g_initialized       (t_crypto && t_crypto->initialized)
+#define g_init_ctx          (t_crypto->context)
+#define g_decrypt_stream    (t_crypto->decrypt_stream)
+#define g_module            (t_crypto->module)
+#define g_rk                (t_crypto->rk)
+#define g_h_data            (t_crypto->h_data)
+#define g_h_combine         (t_crypto->h_combine)
+#define f_init              (t_crypto->init)
+#define f_revert            (t_crypto->revert)
+#define f_ctr               (t_crypto->ctr)
+#define f_ctr_if_ok         (t_crypto->ctr_if_ok)
+#define f_phase1            (t_crypto->phase1)
+#define f_combine           (t_crypto->combine)
+#define f_finalize_verify   (t_crypto->finalize_verify)
+#define f_single_verify     (t_crypto->single_verify)
+#define f_finalize_tag      (t_crypto->finalize_tag)
+#define f_single_tag        (t_crypto->single_tag)
+#define f_graph_condition   (t_crypto->graph_condition)
 
 static int trace_enabled()
 {
@@ -84,25 +118,78 @@ static int resolve(CUfunction* out, const char* name)
 
 extern "C" void hook_cuda_init(void)
 {
-    if (__atomic_load_n(&g_initialized, __ATOMIC_ACQUIRE)) return;
+    CUcontext requested = nullptr;
+    if (cuCtxGetCurrent(&requested) != CUDA_SUCCESS) return;
+    if (t_crypto && t_crypto->initialized &&
+        (!requested || t_crypto->context == requested)) return;
     pthread_mutex_lock(&g_init_mutex);
-    if (g_initialized) { pthread_mutex_unlock(&g_init_mutex); return; }
+    for (CryptoContext* item = g_crypto_contexts; item; item = item->next) {
+        if (item->context == requested && item->initialized) {
+            t_crypto = item;
+            pthread_mutex_unlock(&g_init_mutex);
+            return;
+        }
+    }
 
-    CUcontext saved = nullptr, primary = nullptr;
+    CUcontext saved = requested;
     CUdevice dev = 0;
-    cuCtxGetCurrent(&saved);
-    if (cuCtxGetDevice(&dev) != CUDA_SUCCESS ||
-        cuDevicePrimaryCtxRetain(&primary, dev) != CUDA_SUCCESS ||
-        cuCtxSetCurrent(primary) != CUDA_SUCCESS) {
-        fprintf(stderr, "[DRV-NOREG] primary context setup failed\n");
-        abort();
+    if (!requested) {
+        if (cuDeviceGet(&dev, 0) != CUDA_SUCCESS ||
+            cuDevicePrimaryCtxRetain(&requested, dev) != CUDA_SUCCESS ||
+            cuCtxSetCurrent(requested) != CUDA_SUCCESS) {
+            fprintf(stderr, "[DRV-NOREG] no usable CUDA context\n");
+            pthread_mutex_unlock(&g_init_mutex);
+            return;
+        }
+    } else if (cuCtxGetDevice(&dev) != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return;
     }
 
-    void* aes_key_d = nullptr;
-    if (cukex_derive_key(g_host_key, &aes_key_d) != 0 || !aes_key_d) {
-        fprintf(stderr, "[DRV-NOREG] CUKEX failed\n");
-        abort();
+    if (!g_host_key_ready) {
+        CUcontext primary = nullptr;
+        CUcontext before_key = nullptr;
+        cuCtxGetCurrent(&before_key);
+        if (cuDevicePrimaryCtxRetain(&primary, dev) != CUDA_SUCCESS ||
+            cuCtxSetCurrent(primary) != CUDA_SUCCESS) {
+            fprintf(stderr, "[DRV-NOREG] key primary context setup failed\n");
+            if (primary) cuDevicePrimaryCtxRelease(dev);
+            cuCtxSetCurrent(saved);
+            pthread_mutex_unlock(&g_init_mutex);
+            return;
+        }
+        void* derived_key_d = nullptr;
+        if (cukex_derive_key(g_host_key, &derived_key_d) != 0 ||
+            !derived_key_d) {
+            fprintf(stderr, "[DRV-NOREG] CUKEX failed\n");
+            cuCtxSetCurrent(before_key);
+            cuDevicePrimaryCtxRelease(dev);
+            pthread_mutex_unlock(&g_init_mutex);
+            return;
+        }
+        (void)cuMemsetD8((CUdeviceptr)(uintptr_t)derived_key_d, 0, 16);
+        (void)cuMemFree((CUdeviceptr)(uintptr_t)derived_key_d);
+        g_host_key_ready = 1;
+        cuCtxSetCurrent(before_key);
+        cuDevicePrimaryCtxRelease(dev);
     }
+
+    if (cuCtxSetCurrent(requested) != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return;
+    }
+
+    CryptoContext* created = new (std::nothrow) CryptoContext();
+    if (!created) {
+        cuCtxSetCurrent(saved);
+        pthread_mutex_unlock(&g_init_mutex);
+        return;
+    }
+    created->context = requested;
+    created->device = dev;
+    t_crypto = created;
+    CUdeviceptr aes = 0;
+    void* init_args[4]{};
 
     CUresult rc = CUDA_SUCCESS;
     {
@@ -125,32 +212,47 @@ extern "C" void hook_cuda_init(void)
         resolve(&f_single_tag,
                 "_Z25kernel_gcm_singlewarp_tagPKhmPKjS0_Ph") ||
         resolve(&f_graph_condition, "hook_graph_condition_all_ok")) {
-        fprintf(stderr, "[DRV-NOREG] module initialization failed rc=%d\n", (int)rc);
-        abort();
+        fprintf(stderr, "[DRV-NOREG] module initialization failed rc=%d ctx=%p\n",
+                (int)rc, (void*)requested);
+        goto fail;
     }
 
     if (cuMemAlloc(&g_rk, 44u * sizeof(uint32_t)) != CUDA_SUCCESS ||
         cuMemAlloc(&g_h_data, 64u * 16u) != CUDA_SUCCESS ||
         cuMemAlloc(&g_h_combine, MAX_LAYERS * 32u * 16u) != CUDA_SUCCESS) {
-        fprintf(stderr, "[DRV-NOREG] key material allocation failed\n");
-        abort();
+        fprintf(stderr, "[DRV-NOREG] key material allocation failed ctx=%p\n",
+                (void*)requested);
+        goto fail;
     }
 
-    CUdeviceptr aes = (CUdeviceptr)(uintptr_t)aes_key_d;
-    void* init_args[] = { &aes, &g_rk, &g_h_data, &g_h_combine };
+    if (cuMemAlloc(&aes, 16) != CUDA_SUCCESS ||
+        cuMemcpyHtoD(aes, g_host_key, 16) != CUDA_SUCCESS) {
+        fprintf(stderr, "[DRV-NOREG] context key upload failed ctx=%p\n",
+                (void*)requested);
+        goto fail;
+    }
+    init_args[0] = &aes;
+    init_args[1] = &g_rk;
+    init_args[2] = &g_h_data;
+    init_args[3] = &g_h_combine;
     rc = launch(f_init, 1,1,1, 1,1,1, 0, nullptr, init_args);
     if (rc == CUDA_SUCCESS) rc = cuCtxSynchronize();
     if (rc != CUDA_SUCCESS) {
         fprintf(stderr, "[DRV-NOREG] gpu_init_keymat failed rc=%d\n", (int)rc);
-        abort();
+        (void)cuMemsetD8(aes, 0, 16);
+        (void)cuMemFree(aes);
+        aes = 0;
+        goto fail;
     }
     cuMemsetD8(aes, 0, 16);
     cuMemFree(aes);
+    aes = 0;
 
     if (cuStreamCreate(&g_decrypt_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS)
         g_decrypt_stream = nullptr;
-    g_init_ctx = primary;
-    __atomic_store_n(&g_initialized, 1, __ATOMIC_RELEASE);
+    created->initialized = 1;
+    created->next = g_crypto_contexts;
+    g_crypto_contexts = created;
     fprintf(stderr,
             "[DRV-NOREG] ready module=%p cubin=%u ctx=%p stream=%p "
             "(no nvcc host registration)\n",
@@ -159,7 +261,22 @@ extern "C" void hook_cuda_init(void)
     fflush(stderr);
 
     cuCtxSetCurrent(saved);
-    cuDevicePrimaryCtxRelease(dev);
+    pthread_mutex_unlock(&g_init_mutex);
+    return;
+
+fail:
+    if (aes) {
+        (void)cuMemsetD8(aes, 0, 16);
+        (void)cuMemFree(aes);
+    }
+    if (created->decrypt_stream) (void)cuStreamDestroy(created->decrypt_stream);
+    if (created->h_combine) (void)cuMemFree(created->h_combine);
+    if (created->h_data) (void)cuMemFree(created->h_data);
+    if (created->rk) (void)cuMemFree(created->rk);
+    if (created->module) (void)cuModuleUnload(created->module);
+    delete created;
+    t_crypto = nullptr;
+    cuCtxSetCurrent(saved);
     pthread_mutex_unlock(&g_init_mutex);
 }
 
@@ -169,30 +286,42 @@ extern "C" const uint8_t* hook_get_nonce(void)
     static const uint8_t nonce[12] = {0,1,2,3,4,5,6,7,0,0,0,0};
     return nonce;
 }
-extern "C" void* hook_get_decrypt_stream(void) { return (void*)g_decrypt_stream; }
-extern "C" void* hook_get_init_context(void) { return (void*)g_init_ctx; }
+extern "C" void* hook_get_decrypt_stream(void)
+{
+    hook_cuda_init();
+    return g_initialized ? (void*)g_decrypt_stream : nullptr;
+}
+extern "C" void* hook_get_init_context(void)
+{
+    hook_cuda_init();
+    return g_initialized ? (void*)g_init_ctx : nullptr;
+}
 extern "C" void hook_gcm_set_force_singlewarp(int) {}
-
-struct Pool {
-    CUdeviceptr nonce = 0, tag = 0, patched = 0;
-    CUevent events[POOL_SLOTS]{};
-    uint32_t next = 0;
-    int ready = 0;
-};
-static thread_local Pool pool;
 
 static int ensure_pool()
 {
-    if (pool.ready) return 0;
-    if (cuMemAlloc(&pool.nonce, POOL_SLOTS * 16u) != CUDA_SUCCESS ||
-        cuMemAlloc(&pool.tag, POOL_SLOTS * 16u) != CUDA_SUCCESS ||
-        cuMemAlloc(&pool.patched, POOL_SLOTS * PATCH_CAP * sizeof(uint32_t))
-            != CUDA_SUCCESS) return -1;
-    for (uint32_t i = 0; i < POOL_SLOTS; ++i) {
-        if (cuEventCreate(&pool.events[i], CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
-            pool.events[i] = nullptr;
+    if (!g_initialized) return -1;
+    if (t_crypto->pool_ready) return 0;
+    pthread_mutex_lock(&g_init_mutex);
+    if (t_crypto->pool_ready) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return 0;
     }
-    pool.ready = 1;
+    if (cuMemAlloc(&t_crypto->pool_nonce, POOL_SLOTS * 16u) != CUDA_SUCCESS ||
+        cuMemAlloc(&t_crypto->pool_tag, POOL_SLOTS * 16u) != CUDA_SUCCESS ||
+        cuMemAlloc(&t_crypto->pool_patched,
+                   POOL_SLOTS * PATCH_CAP * sizeof(uint32_t))
+            != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&g_init_mutex);
+        return -1;
+    }
+    for (uint32_t i = 0; i < POOL_SLOTS; ++i) {
+        if (cuEventCreate(&t_crypto->pool_events[i], CU_EVENT_DISABLE_TIMING)
+            != CUDA_SUCCESS)
+            t_crypto->pool_events[i] = nullptr;
+    }
+    t_crypto->pool_ready = 1;
+    pthread_mutex_unlock(&g_init_mutex);
     return 0;
 }
 
@@ -307,11 +436,12 @@ extern "C" int hook_gpu_gcm_decrypt_stream(
     hook_cuda_init();
     if (!g_initialized || ensure_pool()) return -10;
     CUstream s = (CUstream)stream;
-    uint32_t idx = pool.next++ % POOL_SLOTS;
-    CUdeviceptr nonce = pool.nonce + idx * 16u;
-    CUdeviceptr tag = pool.tag + idx * 16u;
-    CUdeviceptr patched = pool.patched + idx * PATCH_CAP * sizeof(uint32_t);
-    if (pool.events[idx]) cuStreamWaitEvent(s, pool.events[idx], 0);
+    uint32_t idx = t_crypto->pool_next.fetch_add(1) % POOL_SLOTS;
+    CUdeviceptr nonce = t_crypto->pool_nonce + idx * 16u;
+    CUdeviceptr tag = t_crypto->pool_tag + idx * 16u;
+    CUdeviceptr patched = t_crypto->pool_patched + idx * PATCH_CAP * sizeof(uint32_t);
+    if (t_crypto->pool_events[idx])
+        cuStreamWaitEvent(s, t_crypto->pool_events[idx], 0);
     if (cuMemcpyHtoDAsync(nonce, h_nonce, 12, s) != CUDA_SUCCESS ||
         cuMemcpyHtoDAsync(tag, h_tag, 16, s) != CUDA_SUCCESS) return -3;
 
@@ -332,7 +462,8 @@ extern "C" int hook_gpu_gcm_decrypt_stream(
     void* ca[] = { &data, &len, &g_rk, &nonce, &ctr_start, &tag };
     if (launch(f_ctr_if_ok, blocks,1,1, 256,1,1, 0, s, ca) != CUDA_SUCCESS)
         return -1;
-    if (pool.events[idx]) cuEventRecord(pool.events[idx], s);
+    if (t_crypto->pool_events[idx])
+        cuEventRecord(t_crypto->pool_events[idx], s);
     if (host_ok && cuMemcpyDtoHAsync(host_ok, tag, 1, s) != CUDA_SUCCESS) return -4;
     return 0;
 }
@@ -345,10 +476,11 @@ extern "C" int hook_gpu_gcm_encrypt_stream(
     hook_cuda_init();
     if (!g_initialized || ensure_pool()) return -10;
     CUstream s = (CUstream)stream;
-    uint32_t idx = pool.next++ % POOL_SLOTS;
-    CUdeviceptr nonce = pool.nonce + idx * 16u;
-    CUdeviceptr tag = pool.tag + idx * 16u;
-    if (pool.events[idx]) cuStreamWaitEvent(s, pool.events[idx], 0);
+    uint32_t idx = t_crypto->pool_next.fetch_add(1) % POOL_SLOTS;
+    CUdeviceptr nonce = t_crypto->pool_nonce + idx * 16u;
+    CUdeviceptr tag = t_crypto->pool_tag + idx * 16u;
+    if (t_crypto->pool_events[idx])
+        cuStreamWaitEvent(s, t_crypto->pool_events[idx], 0);
     if (cuMemcpyHtoDAsync(nonce, h_nonce, 12, s) != CUDA_SUCCESS) return -3;
 
     CUdeviceptr data = (CUdeviceptr)(uintptr_t)d_ptr;
@@ -360,7 +492,8 @@ extern "C" int hook_gpu_gcm_encrypt_stream(
     if (make_ghash_tag(data, len, nonce, tag, s)) return -1;
     if (host_tag && cuMemcpyDtoHAsync(host_tag, tag, 16, s) != CUDA_SUCCESS)
         return -4;
-    if (pool.events[idx]) cuEventRecord(pool.events[idx], s);
+    if (t_crypto->pool_events[idx])
+        cuEventRecord(t_crypto->pool_events[idx], s);
     return 0;
 }
 extern "C" int hook_gpu_decrypt_stream(void* p, uint64_t n,
@@ -487,6 +620,7 @@ struct NativeShadow {
     uint8_t* nonce_out = nullptr;
     uint8_t* tag_out = nullptr;
     uint8_t* ready = nullptr;
+    uint8_t* pre_ok = nullptr;
     hook_graph_crypto_resource_t crypto{};
 };
 
@@ -494,6 +628,7 @@ struct NativeGraphPlan {
     CUcontext context = nullptr;
     CUgraph top = nullptr;
     CUgraph clone = nullptr;
+    CUgraphExec exec = nullptr;
     CUdeviceptr device_ok = 0;
     std::vector<NativeShadow> shadows;
     std::atomic<int> in_flight{0};
@@ -504,8 +639,14 @@ struct NativeGraphPlan {
     uint8_t key[16]{};
 };
 
+struct NativeGraphPool {
+    CUcontext context = nullptr;
+    std::vector<NativeGraphPlan*> slots;
+};
+
 static std::atomic<int> g_graph_input_tamper_used{0};
 static std::atomic<int> g_graph_output_tamper_used{0};
+static std::atomic<int> g_graph_host_pre_fail_used{0};
 
 static bool native_test_once(const char* name, std::atomic<int>& used)
 {
@@ -532,6 +673,7 @@ static void CUDA_CB native_graph_pre(void* opaque)
     plan->auth_result.store(0, std::memory_order_release);
     for (NativeShadow& shadow : plan->shadows) {
         *shadow.ready = 0;
+        *shadow.pre_ok = 0;
         hook_derive_nonce(shadow.nonce_in, GRAPH_IN_PREFIX);
         hook_derive_nonce(shadow.nonce_out, GRAPH_OUT_PREFIX);
         if (!hook_cpu_aes_gcm_encrypt_to(
@@ -541,12 +683,20 @@ static void CUDA_CB native_graph_pre(void* opaque)
             memset(shadow.cipher_in, 0, shadow.bytes);
             memset(shadow.tag_in, 0xa5, 16);
             ok = 0;
+        } else {
+            *shadow.pre_ok = 1;
         }
     }
     if (!plan->shadows.empty() && native_test_once(
             "HOOK_TEST_GRAPH_UVA_INPUT_TAG_MISMATCH_ONCE",
             g_graph_input_tamper_used))
         plan->shadows[0].tag_in[0] ^= 0x80u;
+    if (!plan->shadows.empty() && native_test_once(
+            "HOOK_TEST_GRAPH_UVA_HOST_PRE_FAIL_ONCE",
+            g_graph_host_pre_fail_used)) {
+        *plan->shadows[0].pre_ok = 0;
+        ok = 0;
+    }
     if (!ok) plan->auth_result.store(-1, std::memory_order_release);
 }
 
@@ -619,7 +769,7 @@ static void native_plan_free(NativeGraphPlan* plan)
     delete plan;
 }
 
-extern "C" int hook_graph_native_prepare_mapped(
+static int native_graph_prepare_one(
     void* original_graph_value, void* context_value,
     const hook_graph_native_arg_t* arguments, size_t argument_count,
     void** transformed_graph, void** native_plan)
@@ -689,13 +839,14 @@ extern "C" int hook_graph_native_prepare_mapped(
             shadow.nonce_out = meta + 32;
             shadow.tag_out = meta + 48;
             shadow.ready = meta + 64;
+            shadow.pre_ok = meta + 65;
             memset(meta, 0, 128);
             plan->shadows.push_back(shadow);
         }
     }
     {
         Guard guard;
-        rc = cuMemAlloc(&plan->device_ok, plan->shadows.size());
+        rc = cuMemAlloc(&plan->device_ok, 2u * plan->shadows.size());
         if (rc == CUDA_SUCCESS) rc = cuGraphCreate(&plan->top, 0);
     }
     if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
@@ -765,6 +916,11 @@ extern "C" int hook_graph_native_prepare_mapped(
         rc = native_add_copy(&data_copy, plan->top, &pre, 1, 1,
                              shadow.cipher_in, shadow.device, shadow.bytes);
         if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
+        CUgraphNode pre_ok_copy = nullptr;
+        rc = native_add_copy(
+            &pre_ok_copy, plan->top, &pre, 1, 1, shadow.pre_ok,
+            plan->device_ok + plan->shadows.size() + i, 1);
+        if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
         void* tail = nullptr;
         rc = (CUresult)hook_graph_crypto_add_decrypt(
             plan->top, pre, data_copy, &shadow.crypto,
@@ -773,6 +929,7 @@ extern "C" int hook_graph_native_prepare_mapped(
             (uint64_t)plan->device_ok + i, &tail);
         if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
         decrypt_tails.push_back((CUgraphNode)tail);
+        decrypt_tails.push_back(pre_ok_copy);
     }
 
     CUgraphConditionalHandle conditional = 0;
@@ -786,7 +943,8 @@ extern "C" int hook_graph_native_prepare_mapped(
     void* gate = nullptr;
     rc = (CUresult)hook_graph_crypto_add_condition_gate(
         plan->top, (void* const*)decrypt_tails.data(), decrypt_tails.size(),
-        (uint64_t)plan->device_ok, (uint32_t)plan->shadows.size(),
+        (uint64_t)plan->device_ok,
+        (uint32_t)(2u * plan->shadows.size()),
         (uint64_t)conditional, &gate);
     if (rc != CUDA_SUCCESS) { native_plan_free(plan); return rc; }
 
@@ -851,12 +1009,12 @@ extern "C" int hook_graph_native_prepare_mapped(
     return CUDA_SUCCESS;
 }
 
-extern "C" void hook_graph_native_destroy(void* native_plan)
+static void native_plan_destroy(void* native_plan)
 {
     native_plan_free((NativeGraphPlan*)native_plan);
 }
 
-extern "C" int hook_graph_native_before_launch(
+static int native_plan_before_launch(
     void* native_plan, void* stream, int per_thread)
 {
     NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
@@ -872,7 +1030,7 @@ extern "C" int hook_graph_native_before_launch(
     return CUDA_SUCCESS;
 }
 
-extern "C" void hook_graph_native_after_launch(
+static void native_plan_after_launch(
     void* native_plan, int launch_result)
 {
     NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
@@ -880,7 +1038,7 @@ extern "C" void hook_graph_native_after_launch(
         plan->in_flight.store(0, std::memory_order_release);
 }
 
-extern "C" int hook_graph_native_complete_stream(
+static int native_plan_complete_stream(
     void* native_plan, void* stream, int per_thread)
 {
     NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
@@ -893,10 +1051,150 @@ extern "C" int hook_graph_native_complete_stream(
     return result < 0 ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
 }
 
-extern "C" int hook_graph_native_is_in_flight(void* native_plan)
+static int native_plan_is_in_flight(void* native_plan)
 {
     NativeGraphPlan* plan = (NativeGraphPlan*)native_plan;
     return plan && plan->in_flight.load(std::memory_order_acquire) != 0;
+}
+
+extern "C" int hook_graph_native_prepare_mapped(
+    void* original_graph, void* context,
+    const hook_graph_native_arg_t* arguments, size_t argument_count,
+    void** transformed_graph, void** native_pool)
+{
+    if (transformed_graph) *transformed_graph = nullptr;
+    if (native_pool) *native_pool = nullptr;
+    if (!transformed_graph || !native_pool) return CUDA_ERROR_INVALID_VALUE;
+    int slot_count = 4;
+    if (const char* text = getenv("HOOK_GRAPH_EXEC_POOL_SIZE")) {
+        int parsed = atoi(text);
+        if (parsed >= 2 && parsed <= 4) slot_count = parsed;
+    }
+    NativeGraphPool* pool = new (std::nothrow) NativeGraphPool();
+    if (!pool) return CUDA_ERROR_OUT_OF_MEMORY;
+    pool->context = (CUcontext)context;
+    for (int i = 0; i < slot_count; ++i) {
+        void* graph = nullptr;
+        void* plan_value = nullptr;
+        int rc = native_graph_prepare_one(
+            original_graph, context, arguments, argument_count,
+            &graph, &plan_value);
+        if (rc != CUDA_SUCCESS) {
+            for (NativeGraphPlan* plan : pool->slots) native_plan_free(plan);
+            delete pool;
+            return rc;
+        }
+        pool->slots.push_back((NativeGraphPlan*)plan_value);
+        if (i == 0) *transformed_graph = graph;
+    }
+    *native_pool = pool;
+    return CUDA_SUCCESS;
+}
+
+extern "C" int hook_graph_native_attach_exec(void* native_pool,
+                                               void* primary_exec)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool || pool->slots.empty() || !primary_exec)
+        return CUDA_ERROR_INVALID_VALUE;
+    typedef CUresult (*instantiate_fn)(CUgraphExec*, CUgraph,
+                                       unsigned long long);
+    instantiate_fn instantiate = (instantiate_fn)hook_resolve_cuda_symbol(
+        "cuGraphInstantiateWithFlags");
+    if (!instantiate) return CUDA_ERROR_NOT_SUPPORTED;
+    pool->slots[0]->exec = (CUgraphExec)primary_exec;
+    for (size_t i = 1; i < pool->slots.size(); ++i) {
+        Guard guard;
+        CUresult rc = instantiate(&pool->slots[i]->exec,
+                                  pool->slots[i]->top, 0);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
+    return CUDA_SUCCESS;
+}
+
+extern "C" void hook_graph_native_destroy(void* native_pool)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool) return;
+    typedef CUresult (*destroy_fn)(CUgraphExec);
+    destroy_fn destroy = (destroy_fn)hook_resolve_cuda_symbol(
+        "cuGraphExecDestroy");
+    for (size_t i = 1; i < pool->slots.size(); ++i) {
+        if (pool->slots[i]->exec && destroy) {
+            Guard guard;
+            (void)destroy(pool->slots[i]->exec);
+        }
+    }
+    for (NativeGraphPlan* plan : pool->slots) native_plan_free(plan);
+    delete pool;
+}
+
+extern "C" int hook_graph_native_before_launch(
+    void* native_pool, void* stream, int per_thread, void** selected_exec)
+{
+    if (selected_exec) *selected_exec = nullptr;
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool || !selected_exec) return CUDA_ERROR_INVALID_VALUE;
+    for (NativeGraphPlan* plan : pool->slots)
+        if (plan->auth_result.load(std::memory_order_acquire) < 0)
+            return CUDA_ERROR_UNKNOWN;
+    for (NativeGraphPlan* plan : pool->slots) {
+        int rc = native_plan_before_launch(plan, stream, per_thread);
+        if (rc == CUDA_SUCCESS) {
+            *selected_exec = plan->exec;
+            return plan->exec ? CUDA_SUCCESS : CUDA_ERROR_INVALID_HANDLE;
+        }
+    }
+    return CUDA_ERROR_NOT_READY;
+}
+
+extern "C" void hook_graph_native_after_launch(
+    void* native_pool, void* selected_exec, int launch_result)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool) return;
+    for (NativeGraphPlan* plan : pool->slots)
+        if (plan->exec == (CUgraphExec)selected_exec) {
+            native_plan_after_launch(plan, launch_result);
+            return;
+        }
+}
+
+extern "C" int hook_graph_native_complete_stream(
+    void* native_pool, void* stream, int per_thread)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool) return CUDA_SUCCESS;
+    int first = CUDA_SUCCESS;
+    for (NativeGraphPlan* plan : pool->slots) {
+        int rc = native_plan_complete_stream(plan, stream, per_thread);
+        if (first == CUDA_SUCCESS && rc != CUDA_SUCCESS) first = rc;
+    }
+    return first;
+}
+
+extern "C" int hook_graph_native_complete_context(void* native_pool)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool) return CUDA_SUCCESS;
+    int first = CUDA_SUCCESS;
+    for (NativeGraphPlan* plan : pool->slots) {
+        if (!plan->completed.load(std::memory_order_acquire)) continue;
+        int result = plan->auth_result.exchange(0, std::memory_order_acq_rel);
+        plan->completed.store(0, std::memory_order_release);
+        if (first == CUDA_SUCCESS && result < 0)
+            first = CUDA_ERROR_UNKNOWN;
+    }
+    return first;
+}
+
+extern "C" int hook_graph_native_is_in_flight(void* native_pool)
+{
+    NativeGraphPool* pool = (NativeGraphPool*)native_pool;
+    if (!pool) return 0;
+    for (NativeGraphPlan* plan : pool->slots)
+        if (native_plan_is_in_flight(plan)) return 1;
+    return 0;
 }
 
 static CUresult graph_add_verify(
@@ -1385,6 +1683,84 @@ extern "C" int hook_gpu_staging_describe(void* p, uint64_t* generation,
     }
     pthread_mutex_unlock(&g_device_pool_mutex);
     return slot ? 1 : 0;
+}
+
+extern "C" void hook_crypto_context_release(void* context_value)
+{
+    CUcontext context = (CUcontext)context_value;
+    if (!context) return;
+    Guard guard;
+    CUcontext saved = nullptr;
+    (void)cuCtxGetCurrent(&saved);
+    if (saved != context && cuCtxSetCurrent(context) != CUDA_SUCCESS) return;
+
+    // Detach the device staging pool first.  The caller has synchronized the
+    // context, so even slots previously quarantined are no longer reachable
+    // by DMA or a kernel and can now be reclaimed safely.
+    DeviceStagePool* device_pool = nullptr;
+    pthread_mutex_lock(&g_device_pool_mutex);
+    DeviceStagePool** pool_link = &g_device_pools;
+    while (*pool_link) {
+        if ((*pool_link)->context == context) {
+            device_pool = *pool_link;
+            *pool_link = device_pool->next;
+            device_pool->next = nullptr;
+            break;
+        }
+        pool_link = &(*pool_link)->next;
+    }
+    pthread_mutex_unlock(&g_device_pool_mutex);
+    if (device_pool) {
+        DeviceStageSlot* slot = device_pool->slots;
+        while (slot) {
+            DeviceStageSlot* next = slot->next;
+            if (slot->ptr) (void)cuMemFree(slot->ptr);
+            free(slot);
+            slot = next;
+        }
+        free(device_pool);
+    }
+
+    CryptoContext* crypto = nullptr;
+    pthread_mutex_lock(&g_init_mutex);
+    CryptoContext** crypto_link = &g_crypto_contexts;
+    while (*crypto_link) {
+        if ((*crypto_link)->context == context) {
+            crypto = *crypto_link;
+            *crypto_link = crypto->next;
+            crypto->next = nullptr;
+            crypto->initialized = 0;
+            break;
+        }
+        crypto_link = &(*crypto_link)->next;
+    }
+    pthread_mutex_unlock(&g_init_mutex);
+    if (crypto) {
+        if (crypto->pool_ready) {
+            for (uint32_t i = 0; i < POOL_SLOTS; ++i)
+                if (crypto->pool_events[i])
+                    (void)cuEventDestroy(crypto->pool_events[i]);
+            if (crypto->pool_patched) (void)cuMemFree(crypto->pool_patched);
+            if (crypto->pool_tag) (void)cuMemFree(crypto->pool_tag);
+            if (crypto->pool_nonce) (void)cuMemFree(crypto->pool_nonce);
+        }
+        if (crypto->decrypt_stream)
+            (void)cuStreamDestroy(crypto->decrypt_stream);
+        if (crypto->h_combine) (void)cuMemFree(crypto->h_combine);
+        if (crypto->h_data) (void)cuMemFree(crypto->h_data);
+        if (crypto->rk) (void)cuMemFree(crypto->rk);
+        if (crypto->module) (void)cuModuleUnload(crypto->module);
+        // Do not delete the small metadata object: another application's
+        // thread may still hold it in thread_local t_crypto.  Marking it dead
+        // makes that reference harmless and avoids a TLS use-after-free.
+        crypto->context = nullptr;
+        crypto->pool_ready = 0;
+        crypto->module = nullptr;
+        crypto->decrypt_stream = nullptr;
+        crypto->rk = crypto->h_data = crypto->h_combine = 0;
+        if (t_crypto == crypto) t_crypto = nullptr;
+    }
+    if (saved != context) (void)cuCtxSetCurrent(saved);
 }
 extern "C" int hook_gpu_dump_text(const void*, uint8_t*, uint32_t) { return -95; }
 extern "C" int hook_gpu_poke_text(void*, const uint8_t*, uint32_t) { return -95; }

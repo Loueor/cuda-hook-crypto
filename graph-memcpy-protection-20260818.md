@@ -287,3 +287,10 @@ SHA-256: df9010f01508619d64f6cec459d7d1f6abd1f4c440d4e5b8bb6ae97bfd30b2a6
 ```
 
 ELF 检查仍不含 `__cudaRegister*`、`.nvFatBinSegment` 或 `.nv_fatbin`；稳定库未覆盖。
+# 2026-08-19 补充：Graph direct-UVA multi-exec
+
+Graph memcpy node 的既有保护语义不变。Graph kernel 直接使用 mapped pinned 的 native shadow
+现已从单 exec 扩展为 2--4 个隔离 exec/slot，并补齐 host-pre gate、异步认证错误边界和
+per-context crypto resources。详细实现与 probe 见
+`graph-uva-async-context-multiexec-20260819.md`。这项扩展不代表 HOST-backed VMM 或 Managed
+已经透明保护，也不消除应用并发写同一 allocation 的数据竞争。

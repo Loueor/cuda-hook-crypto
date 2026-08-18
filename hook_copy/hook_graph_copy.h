@@ -24,12 +24,17 @@ CUgraph hook_graph_copy_instantiate_graph(hook_graph_copy_prepare_t* prepare,
                                           CUgraph original_graph);
 
 CUresult hook_graph_copy_before_launch(CUgraphExec exec, CUstream stream,
-                                       int per_thread);
-CUresult hook_graph_copy_after_launch(CUgraphExec exec, CUstream stream,
+                                       int per_thread,
+                                       CUgraphExec* selected_exec);
+CUresult hook_graph_copy_after_launch(CUgraphExec exec,
+                                      CUgraphExec selected_exec,
+                                      CUstream stream,
                                       int per_thread,
                                       CUresult graph_launch_result);
 CUresult hook_graph_copy_complete_stream(CUcontext context, CUstream stream,
                                          int per_thread);
+CUresult hook_graph_copy_complete_context(CUcontext context);
+void hook_graph_copy_release_context(CUcontext context);
 
 #ifdef __cplusplus
 }

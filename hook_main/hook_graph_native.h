@@ -21,12 +21,15 @@ int hook_graph_native_prepare_mapped(
     void* original_graph, void* context,
     const hook_graph_native_arg_t* arguments, size_t argument_count,
     void** transformed_graph, void** native_plan);
+int hook_graph_native_attach_exec(void* native_plan, void* primary_exec);
 void hook_graph_native_destroy(void* native_plan);
 int hook_graph_native_before_launch(void* native_plan, void* stream,
-                                    int per_thread);
-void hook_graph_native_after_launch(void* native_plan, int launch_result);
+                                    int per_thread, void** selected_exec);
+void hook_graph_native_after_launch(void* native_plan, void* selected_exec,
+                                    int launch_result);
 int hook_graph_native_complete_stream(void* native_plan, void* stream,
                                       int per_thread);
+int hook_graph_native_complete_context(void* native_plan);
 int hook_graph_native_is_in_flight(void* native_plan);
 
 #ifdef __cplusplus

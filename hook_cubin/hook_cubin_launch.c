@@ -1612,7 +1612,9 @@ CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
     }
 
     ++g_graph_lifecycle_depth;
-    CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 0);
+    CUgraphExec selected_exec = exec;
+    CUresult copy_rc = hook_graph_copy_before_launch(
+        exec, stream, 0, &selected_exec);
     if (copy_rc != 0) {
         --g_graph_lifecycle_depth;
         return copy_rc;
@@ -1632,8 +1634,9 @@ CUresult HOOK_cuGraphLaunch(CUgraphExec exec, CUstream stream)
               (unsigned long long)n, (void*)exec, (void*)stream);
     }
 
-    CUresult launch_rc = real_cuGraphLaunch(exec, stream);
-    CUresult result = hook_graph_copy_after_launch(exec, stream, 0, launch_rc);
+    CUresult launch_rc = real_cuGraphLaunch(selected_exec, stream);
+    CUresult result = hook_graph_copy_after_launch(
+        exec, selected_exec, stream, 0, launch_rc);
     --g_graph_lifecycle_depth;
     return result;
 }
@@ -1816,13 +1819,16 @@ CUresult HOOK_cuGraphLaunch_ptsz(CUgraphExec exec, CUstream stream)
              : (CUresult)-1;
     }
     ++g_graph_lifecycle_depth;
-    CUresult copy_rc = hook_graph_copy_before_launch(exec, stream, 1);
+    CUgraphExec selected_exec = exec;
+    CUresult copy_rc = hook_graph_copy_before_launch(
+        exec, stream, 1, &selected_exec);
     if (copy_rc != 0) {
         --g_graph_lifecycle_depth;
         return copy_rc;
     }
-    CUresult launch_rc = real_cuGraphLaunch_ptsz(exec, stream);
-    CUresult result = hook_graph_copy_after_launch(exec, stream, 1, launch_rc);
+    CUresult launch_rc = real_cuGraphLaunch_ptsz(selected_exec, stream);
+    CUresult result = hook_graph_copy_after_launch(
+        exec, selected_exec, stream, 1, launch_rc);
     --g_graph_lifecycle_depth;
     return result;
 }

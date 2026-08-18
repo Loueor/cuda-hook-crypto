@@ -1,6 +1,6 @@
 # CUDA Hook / UVA / Graph 当前转接入口
 
-最后核对：2026-08-18 17:45 CST
+最后核对：2026-08-19 02:15 CST
 
 > 本文件是新对话的唯一入口，不替代详细设计文档。新代理必须先完整读完本文件，再按下述
 > 顺序读取权威原文；不得只根据本文件的摘要直接修改代码。
@@ -30,12 +30,13 @@ Git 分支:
 3. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/UVA-current.md`
 4. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/graph-memcpy-protection-20260818.md`
 5. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/engine-matrix-native-async-20260818.md`
-6. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/delete.md`
-7. `/home/guanghui/LLM_test/cuda13.md`
+6. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/graph-uva-async-context-multiexec-20260819.md`
+7. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/delete.md`
+8. `/home/guanghui/LLM_test/cuda13.md`
 
 需要理解 Hook 总体代码结构、构建目标或环境变量时，再完整阅读：
 
-8. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/readme.md`
+9. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/readme.md`
 
 `UVA-report.md` 是历史实验日志，只用于补充早期演进背景。它与当前源码或
 `UVA-current.md` 冲突时，以当前开发源码和 `UVA-current.md` 为准。
@@ -140,21 +141,23 @@ SGLang: Graph kernel nodes=1468, pointer candidates=2451, unscannable=0
    launch=600、node-set 后 instantiate 成功、exec-set/exec-update 引入 UVA=801。
 8. **Managed 后置**：先观测/拒绝；CPU/GPU ownership、residency、migration、dirty 和
    write-back 语义定义清楚后再透明转换。
-9. **仍需验证/实现**：child Graph direct-UVA、多个 allocation/offset、多 stream、context
-   destroy/error quarantine、Graph-native 性能，以及 HOST VMM creation-time virtualization。
+9. **2026-08-19 已完成**：多个 allocation/offset、multi-stream、in-flight stream destroy、
+   custom-context destroy/recreate，以及 2--4 个 native exec/shadow slot。
+10. **仍需验证/实现**：child Graph direct-UVA、primary-context reset/release、多 GPU、真实异步
+    Driver error quarantine/recovery、Graph-native 性能，以及 HOST VMM creation-time virtualization。
 
 ### Protected Graph 并发边界
 
-同一 Graph-native protected exec 当前只有一套 persistent `T/cipher/nonce/tag/status/write-back`
-资源，因此重叠 replay 会在第二次 launch 返回 600。普通无 protected plan 的纯 GPU Graph
-不会被这条规则统一拒绝。UNKNOWN 仍按 RW；不能因观察上“像只读”就放宽。
+同一 Graph-native protected logical exec 当前预建 2--4 套独立
+`CUgraphExec/T/cipher/nonce/tag/status/write-back`，默认 4；前 N 个重叠 launch 分配不同 slot，
+第 N+1 个返回 600。普通无 protected plan 的纯 GPU Graph 不受此限制。slot 隔离不消除应用
+对同一 mapped allocation 的并发写竞争。UNKNOWN 仍按 RW；不能因观察上“像只读”就放宽。
 
-未来通用方案是预建多个 `CUgraphExec` 副本并分别绑定独立 per-replay slot，再以 completion
-event 回收；需要 per-context manager、generation 防 ABA、grow/fail 耗尽策略和异常
-quarantine。只读快速路径必须以 module hash + kernel name + arg index + allocation kind 的
-可信策略身份为前提，并且 host 数据版本在全部 in-flight replay 期间稳定。
+认证结果已经在 stream/event/context 的 synchronize/query 边界传播；CPU pre-encrypt 失败由
+`host_pre_ok` 参与 conditional gate，应用 clone 不执行。crypto CUDA handle 已按 context 隔离，
+custom context 销毁并复用同一数值 handle 的两周期 probe 通过。
 
-最新构建 SHA-256：`df9010f01508619d64f6cec459d7d1f6abd1f4c440d4e5b8bb6ae97bfd30b2a6`。
+最新构建 SHA-256：`7008fe53829ce3427751ffff3ee086dfc3fc29d5a1e16a85cc6626dafc09167a`。
 Llama-3.1-8B-AWQ 的 vLLM/SGLang Graph 回归均完成 15 顺序、长 prompt、4 并发；显式
 `HOOK_UVA_LAUNCH_SCAN=1` 时分别扫描 2215/2030 个 Graph kernel node、11253/3826 个
 8-byte pointer candidate，三类 direct-UVA 命中仍均为 0。结果目录：
@@ -168,30 +171,21 @@ Llama-3.1-8B-AWQ 的 vLLM/SGLang Graph 回归均完成 15 顺序、长 prompt、
 /home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/
   build/sm_89/cuda13-noreg/libhook_sm_89_cuda13_noreg.so
 SHA-256:
-  cc01e6f83257e30e33851f4abee9598355430a887e5dc30be60363920f347a0f
+  7008fe53829ce3427751ffff3ee086dfc3fc29d5a1e16a85cc6626dafc09167a
 ```
 
-实际 Git 工作树当前 HEAD：
+Git 分支仍为 `cuda13-uva-native-async-20260818`。本轮五项修改、三个新 probe 和专题文档已
+整理为一个提交并推送；具体提交号以远端工作树中的 `git log -1 --oneline` 为准，工作树应
+保持 clean。主要内容包括：
 
 ```text
-b68ceb8 Protect PCIe memcpy nodes in CUDA Graph replay
-```
-
-截至本次转接，Git 工作树含本轮未提交源码、probe 和文档修改；以 `git status --short`
-实时结果为准。主要新增/修改包括：
-
-```text
-M UVA-current.md
-M delete.md
-M graph-memcpy-protection-20260818.md
-M hook_main/hook_common.[ch]
-M hook_copy/hook_graph_copy.[ch]
-M hook_cubin/hook_cubin_launch.c
-M hook_uva/hook_uva.[ch]
-M hook_uva/hook_uva_observe.[ch]
-?? CURRENT-HANDOFF.md
-?? tools/graph_uva_direct_probe.c
-?? tools/graph_uva_update_probe.c
+hook_main/hook_kernels_driver_host.cpp
+hook_main/hook_graph_native.h
+hook_copy/hook_copy.c
+hook_copy/hook_graph_copy.[ch]
+hook_cubin/hook_cubin_launch.c
+tools/graph_uva_{advanced,boundary,context_cycle}_probe.c
+graph-uva-async-context-multiexec-20260819.md
 ```
 
 ## 9. 冻结事项

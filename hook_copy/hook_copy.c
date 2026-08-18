@@ -64,6 +64,7 @@ extern void  hook_gpu_staging_quarantine(void* d_staging);
 extern int   hook_gpu_staging_describe(void* d_staging, uint64_t* generation,
                                         size_t* capacity);
 extern CUresult hook_gpu_staging_last_error(void);
+extern void hook_crypto_context_release(void* context);
 
 
 // =============================================================================
@@ -89,6 +90,8 @@ typedef CUresult (*cuEventQuery_func)(CUevent);
 typedef CUresult (*cuCtxGetCurrent_func)(CUcontext*);
 typedef CUresult (*cuCtxSetCurrent_func)(CUcontext);
 typedef CUresult (*cuCtxSynchronize_func)(void);
+typedef CUresult (*cuCtxDestroy_func)(CUcontext);
+typedef CUresult (*cuStreamDestroy_func)(CUstream);
 typedef void (*copy_host_fn)(void*);
 typedef CUresult (*cuLaunchHostFunc_func)(CUstream, copy_host_fn, void*);
 typedef CUresult (*cuMemcpy2D_func)(const void*);
@@ -247,6 +250,10 @@ static cuCtxGetCurrent_func       real_cuCtxGetCurrent       = NULL;
 static cuCtxSetCurrent_func       real_cuCtxSetCurrent       = NULL;
 static cuCtxSynchronize_func      real_cuCtxSynchronize      = NULL;
 static cuCtxSynchronize_func      raw_cuCtxSynchronize       = NULL;
+static cuCtxDestroy_func          real_cuCtxDestroy          = NULL;
+static cuCtxDestroy_func          raw_cuCtxDestroy           = NULL;
+static cuStreamDestroy_func       real_cuStreamDestroy       = NULL;
+static cuStreamDestroy_func       raw_cuStreamDestroy        = NULL;
 static cuLaunchHostFunc_func      real_cuLaunchHostFunc      = NULL;
 static cuMemcpy2D_func            real_cuMemcpy2D            = NULL;
 static cuMemcpy2D_func            real_cuMemcpy2D_ptds       = NULL;
@@ -738,6 +745,33 @@ static void destroy_all_pin_pools(void)
     }
 }
 
+static void destroy_pin_pool_context(CUcontext context)
+{
+    pin_pool_ctx_t* pool = NULL;
+    pthread_mutex_lock(&g_pin_pool_lock);
+    pin_pool_ctx_t** link = &g_pin_pools;
+    while (*link) {
+        if ((*link)->context == context) {
+            pool = *link;
+            *link = pool->next;
+            pool->next = NULL;
+            break;
+        }
+        link = &(*link)->next;
+    }
+    pthread_mutex_unlock(&g_pin_pool_lock);
+    if (!pool) return;
+    pin_slot_t* slot = pool->slots;
+    while (slot) {
+        pin_slot_t* next = slot->next;
+        if (slot->buf && real_cuMemFreeHost)
+            (void)real_cuMemFreeHost(slot->buf);
+        free(slot);
+        slot = next;
+    }
+    free(pool);
+}
+
 static size_t pool_env_mb(const char* name, size_t default_bytes)
 {
     const char* value = getenv(name);
@@ -829,6 +863,8 @@ typedef struct copy_event_fence_s {
     CUevent event;
     CUcontext context;
     CUstream stream_key;
+    CUstream api_stream;
+    int per_thread;
     long submit_tid;
     uint64_t max_pending_id;
     struct copy_event_fence_s* next;
@@ -1053,7 +1089,8 @@ static uint64_t copy_pending_stream_max_id(CUcontext context,
 }
 
 static void copy_event_fence_record(CUevent event, CUcontext context,
-                                    CUstream stream_key, long tid)
+                                    CUstream stream_key, CUstream api_stream,
+                                    int per_thread, long tid)
 {
     uint64_t max_id = copy_pending_stream_max_id(context, stream_key, tid);
     pthread_mutex_lock(&g_pending_lock);
@@ -1070,6 +1107,8 @@ static void copy_event_fence_record(CUevent event, CUcontext context,
     if (fence) {
         fence->context = context;
         fence->stream_key = stream_key;
+        fence->api_stream = api_stream;
+        fence->per_thread = per_thread;
         fence->submit_tid = tid;
         fence->max_pending_id = max_id;
     }
@@ -1077,7 +1116,8 @@ static void copy_event_fence_record(CUevent event, CUcontext context,
 }
 
 static int copy_event_fence_lookup(CUevent event, CUcontext* context,
-                                   CUstream* stream_key, long* tid,
+                                   CUstream* stream_key, CUstream* api_stream,
+                                   int* per_thread, long* tid,
                                    uint64_t* max_id)
 {
     int found = 0;
@@ -1087,6 +1127,8 @@ static int copy_event_fence_lookup(CUevent event, CUcontext* context,
         if (fence->event == event) {
             if (context) *context = fence->context;
             if (stream_key) *stream_key = fence->stream_key;
+            if (api_stream) *api_stream = fence->api_stream;
+            if (per_thread) *per_thread = fence->per_thread;
             if (tid) *tid = fence->submit_tid;
             if (max_id) *max_id = fence->max_pending_id;
             found = 1;
@@ -1106,6 +1148,22 @@ static void copy_event_fence_remove(CUevent event)
         copy_event_fence_t* victim = *link;
         *link = victim->next;
         free(victim);
+    }
+    pthread_mutex_unlock(&g_pending_lock);
+}
+
+static void copy_event_fence_remove_context(CUcontext context)
+{
+    pthread_mutex_lock(&g_pending_lock);
+    copy_event_fence_t** link = &g_event_fences;
+    while (*link) {
+        if ((*link)->context == context) {
+            copy_event_fence_t* victim = *link;
+            *link = victim->next;
+            free(victim);
+            continue;
+        }
+        link = &(*link)->next;
     }
     pthread_mutex_unlock(&g_pending_lock);
 }
@@ -2402,9 +2460,62 @@ static CUresult HOOK_cuCtxSynchronize(void)
         CUresult async_rc = copy_pending_finalize_scope(
             context, 1, NULL, 0, UINT64_MAX, 0);
         if (async_rc) rc = async_rc;
+        CUresult graph_rc = hook_graph_copy_complete_context(context);
+        if (rc == 0 && graph_rc != 0) rc = graph_rc;
     }
     g_in_hook = 0;
     return rc;
+}
+
+static CUresult HOOK_cuStreamDestroy(CUstream stream)
+{
+    if (!raw_cuStreamDestroy)
+        return (CUresult)COPY_CUDA_ERROR_NOT_SUPPORTED;
+    if (g_in_hook) return raw_cuStreamDestroy(stream);
+    CUresult completion = impl_cuStreamSynchronize(
+        stream, raw_cuStreamSynchronize, 0);
+    g_in_hook = 1;
+    CUresult destroy_rc = raw_cuStreamDestroy(stream);
+    g_in_hook = 0;
+    return completion != 0 ? completion : destroy_rc;
+}
+
+static CUresult HOOK_cuCtxDestroy(CUcontext context)
+{
+    if (!raw_cuCtxDestroy || !context)
+        return (CUresult)COPY_CUDA_ERROR_INVALID_VALUE;
+    if (g_in_hook) return raw_cuCtxDestroy(context);
+
+    CUcontext saved = NULL;
+    if (real_cuCtxGetCurrent) (void)real_cuCtxGetCurrent(&saved);
+    if (saved != context &&
+        (!real_cuCtxSetCurrent || real_cuCtxSetCurrent(context) != 0))
+        return (CUresult)COPY_CUDA_ERROR_INVALID_VALUE;
+
+    g_in_hook = 1;
+    CUresult sync_rc = raw_cuCtxSynchronize
+                     ? raw_cuCtxSynchronize()
+                     : (CUresult)COPY_CUDA_ERROR_NOT_SUPPORTED;
+    CUresult completion = sync_rc;
+    if (sync_rc == 0) {
+        CUresult async_rc = copy_pending_finalize_scope(
+            context, 1, NULL, 0, UINT64_MAX, 0);
+        CUresult graph_rc = hook_graph_copy_complete_context(context);
+        if (async_rc != 0) completion = async_rc;
+        else if (graph_rc != 0) completion = graph_rc;
+
+        // All context work is now proven complete.  Release plans before the
+        // crypto module and its per-context key/staging resources.
+        hook_graph_copy_release_context(context);
+        destroy_pin_pool_context(context);
+        copy_event_fence_remove_context(context);
+        hook_crypto_context_release(context);
+    }
+    if (saved != context && real_cuCtxSetCurrent)
+        (void)real_cuCtxSetCurrent(saved);
+    CUresult destroy_rc = raw_cuCtxDestroy(context);
+    g_in_hook = 0;
+    return completion != 0 ? completion : destroy_rc;
 }
 
 static CUresult impl_cuEventRecord(CUevent event, CUstream stream,
@@ -2420,6 +2531,7 @@ static CUresult impl_cuEventRecord(CUevent event, CUstream stream,
     if (rc == 0 && context)
         copy_event_fence_record(event, context,
                                 copy_stream_key(stream, per_thread),
+                                stream, per_thread,
                                 (long)syscall(SYS_gettid));
     g_in_hook = 0;
     return rc;
@@ -2452,6 +2564,7 @@ static CUresult impl_cuEventRecordWithFlags(
     if (rc == 0 && context)
         copy_event_fence_record(event, context,
                                 copy_stream_key(stream, per_thread),
+                                stream, per_thread,
                                 (long)syscall(SYS_gettid));
     g_in_hook = 0;
     return rc;
@@ -2484,13 +2597,19 @@ static CUresult HOOK_cuEventSynchronize(CUevent event)
     if (rc == 0) {
         CUcontext context = NULL;
         CUstream stream_key = NULL;
+        CUstream api_stream = NULL;
+        int per_thread = 0;
         long tid = 0;
         uint64_t max_id = 0;
         CUresult async_rc = 0;
         if (copy_event_fence_lookup(event, &context, &stream_key,
+                                    &api_stream, &per_thread,
                                     &tid, &max_id) && context) {
             async_rc = copy_pending_finalize_scope(
                 context, 0, stream_key, tid, max_id, 0);
+            CUresult graph_rc = hook_graph_copy_complete_stream(
+                context, api_stream, per_thread);
+            if (async_rc == 0 && graph_rc != 0) async_rc = graph_rc;
         } else {
             async_rc = copy_pending_reap_current_context();
         }
@@ -2510,13 +2629,19 @@ static CUresult HOOK_cuEventQuery(CUevent event)
     if (rc == 0) {
         CUcontext context = NULL;
         CUstream stream_key = NULL;
+        CUstream api_stream = NULL;
+        int per_thread = 0;
         long tid = 0;
         uint64_t max_id = 0;
         CUresult async_rc = 0;
         if (copy_event_fence_lookup(event, &context, &stream_key,
+                                    &api_stream, &per_thread,
                                     &tid, &max_id) && context) {
             async_rc = copy_pending_finalize_scope(
                 context, 0, stream_key, tid, max_id, 0);
+            CUresult graph_rc = hook_graph_copy_complete_stream(
+                context, api_stream, per_thread);
+            if (async_rc == 0 && graph_rc != 0) async_rc = graph_rc;
         } else {
             async_rc = copy_pending_reap_current_context();
         }
@@ -2577,7 +2702,11 @@ CUresult cuMemcpy3DAsync_v2(const void* p, CUstream st) { return HOOK_cuMemcpy3D
 
 CUresult cuStreamSynchronize(CUstream st) { return HOOK_cuStreamSynchronize(st); }
 CUresult cuStreamQuery(CUstream st) { return HOOK_cuStreamQuery(st); }
+CUresult cuStreamDestroy(CUstream st) { return HOOK_cuStreamDestroy(st); }
+CUresult cuStreamDestroy_v2(CUstream st) { return HOOK_cuStreamDestroy(st); }
 CUresult cuCtxSynchronize(void) { return HOOK_cuCtxSynchronize(); }
+CUresult cuCtxDestroy(CUcontext ctx) { return HOOK_cuCtxDestroy(ctx); }
+CUresult cuCtxDestroy_v2(CUcontext ctx) { return HOOK_cuCtxDestroy(ctx); }
 CUresult cuEventRecord(CUevent ev, CUstream st) { return HOOK_cuEventRecord(ev, st); }
 CUresult cuEventRecordWithFlags(CUevent ev, CUstream st, unsigned int flags) { return HOOK_cuEventRecordWithFlags(ev, st, flags); }
 CUresult cuEventSynchronize(CUevent ev) { return HOOK_cuEventSynchronize(ev); }
@@ -2675,6 +2804,14 @@ void hook_copy_register(void)
     real_cuCtxSetCurrent    = (cuCtxSetCurrent_func)    hook_resolve_cuda_symbol("cuCtxSetCurrent");
     raw_cuCtxSynchronize    = (cuCtxSynchronize_func)   hook_resolve_cuda_symbol("cuCtxSynchronize");
     real_cuCtxSynchronize   = raw_cuCtxSynchronize;
+    raw_cuCtxDestroy        = (cuCtxDestroy_func) hook_resolve_cuda_symbol("cuCtxDestroy_v2");
+    if (!raw_cuCtxDestroy)
+        raw_cuCtxDestroy    = (cuCtxDestroy_func) hook_resolve_cuda_symbol("cuCtxDestroy");
+    real_cuCtxDestroy       = raw_cuCtxDestroy;
+    raw_cuStreamDestroy     = (cuStreamDestroy_func) hook_resolve_cuda_symbol("cuStreamDestroy_v2");
+    if (!raw_cuStreamDestroy)
+        raw_cuStreamDestroy = (cuStreamDestroy_func) hook_resolve_cuda_symbol("cuStreamDestroy");
+    real_cuStreamDestroy    = raw_cuStreamDestroy;
     real_cuLaunchHostFunc   = (cuLaunchHostFunc_func)   hook_resolve_cuda_symbol("cuLaunchHostFunc");
     real_cuMemcpy2D         = (cuMemcpy2D_func)         hook_resolve_cuda_symbol("cuMemcpy2D_v2");
     real_cuMemcpy2DAsync    = (cuMemcpy2DAsync_func)    hook_resolve_cuda_symbol("cuMemcpy2DAsync_v2");
@@ -2718,14 +2855,51 @@ void hook_copy_register(void)
     // the ordinary dispatch early return.
     hook_graph_copy_register();
 
+    // Graph direct-UVA authentication completes asynchronously in host nodes.
+    // Its error therefore has to cross the same stream/event/context
+    // observation boundaries even when ordinary copy encryption is disabled.
+    #define REG_IF(name, real_var, hook_fn) \
+        do { if (real_var) hook_register_symbol(name, (void**)&(real_var), (void*)(hook_fn)); } while (0)
+    if (hook_graph_lifecycle_enabled()) {
+        hook_register_symbol_ptsz(
+            "cuStreamSynchronize", "cuStreamSynchronize_ptsz",
+            (void**)&real_cuStreamSynchronize,
+            (void*)HOOK_cuStreamSynchronize,
+            (void**)&real_cuStreamSynchronize_ptsz,
+            (void*)HOOK_cuStreamSynchronize_ptsz);
+        hook_register_symbol_ptsz(
+            "cuStreamQuery", "cuStreamQuery_ptsz",
+            (void**)&real_cuStreamQuery, (void*)HOOK_cuStreamQuery,
+            (void**)&real_cuStreamQuery_ptsz, (void*)HOOK_cuStreamQuery_ptsz);
+        REG_IF("cuCtxSynchronize", real_cuCtxSynchronize,
+               HOOK_cuCtxSynchronize);
+        hook_register_symbol_ptsz(
+            "cuEventRecord", "cuEventRecord_ptsz",
+            (void**)&real_cuEventRecord, (void*)HOOK_cuEventRecord,
+            (void**)&real_cuEventRecord_ptsz,
+            (void*)HOOK_cuEventRecord_ptsz);
+        if (real_cuEventRecordWithFlags)
+            hook_register_symbol_ptsz(
+                "cuEventRecordWithFlags", "cuEventRecordWithFlags_ptsz",
+                (void**)&real_cuEventRecordWithFlags,
+                (void*)HOOK_cuEventRecordWithFlags,
+                (void**)&real_cuEventRecordWithFlags_ptsz,
+                (void*)HOOK_cuEventRecordWithFlags_ptsz);
+        REG_IF("cuEventSynchronize", real_cuEventSynchronize,
+               HOOK_cuEventSynchronize);
+        REG_IF("cuEventQuery", real_cuEventQuery, HOOK_cuEventQuery);
+        REG_IF("cuEventDestroy", real_cuEventDestroy, HOOK_cuEventDestroy);
+        REG_IF("cuEventDestroy_v2", real_cuEventDestroy, HOOK_cuEventDestroy);
+        REG_IF("cuStreamDestroy", real_cuStreamDestroy, HOOK_cuStreamDestroy);
+        REG_IF("cuStreamDestroy_v2", real_cuStreamDestroy, HOOK_cuStreamDestroy);
+        REG_IF("cuCtxDestroy", real_cuCtxDestroy, HOOK_cuCtxDestroy);
+        REG_IF("cuCtxDestroy_v2", real_cuCtxDestroy, HOOK_cuCtxDestroy);
+    }
+
     if (!g_hook_cfg.enable_copy) {
         LOG_I("HOOK_ENABLE_COPY=0 — dispatch registry not populated");
         return;
     }
-
-    // 工具宏: 只在 real 解析到时才注册 (有些老驱动没有 _ptds 变体)
-    #define REG_IF(name, real_var, hook_fn) \
-        do { if (real_var) hook_register_symbol(name, (void**)&(real_var), (void*)(hook_fn)); } while (0)
 
     // PTDS/PTSZ 当前只观察后透传，不做加解密；用于确认真实框架是否使用这些入口。
     hook_register_symbol_ptsz("cuMemcpyHtoD_v2", "cuMemcpyHtoD_v2_ptds",
@@ -2768,36 +2942,6 @@ void hook_copy_register(void)
         hook_register_symbol_ptsz("cuMemcpyAsync", "cuMemcpyAsync_ptsz",
                                   (void**)&real_cuMemcpyAsync, (void*)HOOK_cuMemcpyAsync,
                                   (void**)&real_cuMemcpyAsync_ptsz, (void*)HOOK_cuMemcpyAsync_ptsz);
-
-    hook_register_symbol_ptsz(
-        "cuStreamSynchronize", "cuStreamSynchronize_ptsz",
-        (void**)&real_cuStreamSynchronize,
-        (void*)HOOK_cuStreamSynchronize,
-        (void**)&real_cuStreamSynchronize_ptsz,
-        (void*)HOOK_cuStreamSynchronize_ptsz);
-    hook_register_symbol_ptsz(
-        "cuStreamQuery", "cuStreamQuery_ptsz",
-        (void**)&real_cuStreamQuery, (void*)HOOK_cuStreamQuery,
-        (void**)&real_cuStreamQuery_ptsz, (void*)HOOK_cuStreamQuery_ptsz);
-    REG_IF("cuCtxSynchronize", real_cuCtxSynchronize,
-           HOOK_cuCtxSynchronize);
-    hook_register_symbol_ptsz(
-        "cuEventRecord", "cuEventRecord_ptsz",
-        (void**)&real_cuEventRecord, (void*)HOOK_cuEventRecord,
-        (void**)&real_cuEventRecord_ptsz,
-        (void*)HOOK_cuEventRecord_ptsz);
-    if (real_cuEventRecordWithFlags)
-        hook_register_symbol_ptsz(
-            "cuEventRecordWithFlags", "cuEventRecordWithFlags_ptsz",
-            (void**)&real_cuEventRecordWithFlags,
-            (void*)HOOK_cuEventRecordWithFlags,
-            (void**)&real_cuEventRecordWithFlags_ptsz,
-            (void*)HOOK_cuEventRecordWithFlags_ptsz);
-    REG_IF("cuEventSynchronize", real_cuEventSynchronize,
-           HOOK_cuEventSynchronize);
-    REG_IF("cuEventQuery", real_cuEventQuery, HOOK_cuEventQuery);
-    REG_IF("cuEventDestroy", real_cuEventDestroy, HOOK_cuEventDestroy);
-    REG_IF("cuEventDestroy_v2", real_cuEventDestroy, HOOK_cuEventDestroy);
 
     hook_register_symbol_ptsz("cuMemcpy2D_v2", "cuMemcpy2D_v2_ptds",
                               (void**)&real_cuMemcpy2D, (void*)HOOK_cuMemcpy2D,
