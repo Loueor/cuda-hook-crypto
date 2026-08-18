@@ -1,4 +1,10 @@
-# Hook_Driver_API_DEMO
+# Extended implementation reference
+
+> [!IMPORTANT]
+> This document preserves the detailed implementation notes and full environment-variable
+> reference from the former project README. For current status and public navigation, start
+> with [`README.md`](../README.md); for UVA/Graph correctness boundaries, the current-state
+> documents linked there take precedence.
 
 > 文档导航：工作区入口见 `../DOCS.md`；UVA 当前设计见 `UVA-current.md`；`UVA-report.md` 保留历史实验过程。涉及 mapped pinned、Managed、VMM、shadow、write-back 时不要只依据历史报告的早期章节。
 

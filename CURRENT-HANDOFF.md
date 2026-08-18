@@ -218,7 +218,18 @@ CUDA 13 原生停滞问题暂时冻结。当前结论是 Hook 自身 nvcc host s
 开发构建。`CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1` 是当前回归配置；不要把它与 production
 auto 配置的完整性覆盖和性能直接等同。
 
-## 11. 本文件维护规则
+## 11. GitHub README 与性能图
+
+项目首页已重构为标准 `README.md`：先给出项目定位、保护模型、三档性能结果、快速构建、
+覆盖矩阵和已知限制，再导航到专题文档。原 542 行详细说明保留为
+`docs/implementation-reference.md`，不再承担 GitHub 首页职责。
+
+新增 `tools/plot_api_throughput.py`，从
+`results/api-throughput-20260819-summary.csv` 确定性生成 64 MiB 三档对比图；图中覆盖线性/
+通用 copy、2D/3D、Graph memcpy 和 direct mapped-UVA，共 23 类路径。SVG 用于 README 无损
+展示，PNG 用于外部文档。图表只做数据呈现，没有修改生产 Hook 或构建 SHA。
+
+## 12. 本文件维护规则
 
 任何代理完成以下任一事项后，必须在结束当前任务前更新本文件：
 
