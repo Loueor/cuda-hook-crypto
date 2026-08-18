@@ -824,3 +824,9 @@ crypto module/key/stream/pool；multi-allocation/offset/multi-stream/异常销�
 完整设计、测试矩阵、真实 vLLM/SGLang 回归和剩余边界见
 `graph-uva-async-context-multiexec-20260819.md`。后文较早的“单一 persistent slot / overlap 一律
 600 / 任意 custom context 尚不支持”等描述均属于更新前状态，以本节和专题文档为准。
+# 2026-08-19 吞吐实验与新缺陷
+
+完整 API throughput 对照见 `api-throughput-20260819.md`。实验确认普通 launch mapped-UVA
+存在参数恢复缺陷：pre-launch 将应用 `kernelParams[i]` 原地替换为 temp，post-launch 没有恢复
+原 alias；复用同一参数存储时后续 launch 可能绕过保护。另有 `HOOK_PASSTHROUGH=1` 与
+`HOOK_UVA_ENCRYPT=1` 优先级不一致问题。这两项尚未在本轮性能测试中修改，必须先修复并回归。

@@ -1,6 +1,6 @@
 # CUDA Hook / UVA / Graph 当前转接入口
 
-最后核对：2026-08-19 02:15 CST
+最后核对：2026-08-19 03:20 CST
 
 > 本文件是新对话的唯一入口，不替代详细设计文档。新代理必须先完整读完本文件，再按下述
 > 顺序读取权威原文；不得只根据本文件的摘要直接修改代码。
@@ -31,12 +31,13 @@ Git 分支:
 4. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/graph-memcpy-protection-20260818.md`
 5. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/engine-matrix-native-async-20260818.md`
 6. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/graph-uva-async-context-multiexec-20260819.md`
-7. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/delete.md`
-8. `/home/guanghui/LLM_test/cuda13.md`
+7. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/api-throughput-20260819.md`
+8. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/delete.md`
+9. `/home/guanghui/LLM_test/cuda13.md`
 
 需要理解 Hook 总体代码结构、构建目标或环境变量时，再完整阅读：
 
-9. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/readme.md`
+10. `/home/guanghui/cuda13-migration/hook-observe-dev-20260804/source/readme.md`
 
 `UVA-report.md` 是历史实验日志，只用于补充早期演进背景。它与当前源码或
 `UVA-current.md` 冲突时，以当前开发源码和 `UVA-current.md` 为准。
@@ -188,7 +189,27 @@ tools/graph_uva_{advanced,boundary,context_cycle}_probe.c
 graph-uva-async-context-multiexec-20260819.md
 ```
 
-## 9. 冻结事项
+## 9. 2026-08-19 API 吞吐实验
+
+完成 no-hook、Hook-loaded/protection-off、protected 三档对照；4 KiB/1 MiB/16 MiB/64 MiB，
+三轮 median。64 MiB protected 吞吐：HtoD 3.782、DtoH 2.707 GiB/s；HtoD async batch4
+4.719 GiB/s；Graph memcpy HtoD/DtoH 3.732/2.556 GiB/s；Graph direct mapped-UVA RW
+1.598 GiB/s；普通 launch mapped-UVA RW 1.356 GiB/s。大块 protection-off 与 no-hook 基本
+一致。完整方法和全部结果见 `api-throughput-20260819.md`，原始 CSV 位于开发树同级
+`../api-throughput-20260819/`。
+
+实验发现两个待修复的正确性问题：
+
+1. `HOOK_PASSTHROUGH=1` 与 `HOOK_UVA_ENCRYPT=1` 的优先级不一致：allocation 仍 shadow，但
+   Graph lifecycle 被跳过；
+2. 普通 launch mapped-UVA 参数替换会原地修改应用 `kernelParams[i]`，post-launch 未恢复；复用
+   同一参数存储时后续 launch 可能绕过 registry 命中并继续使用旧 temp pointer。
+
+第二项是当前最高优先级，必须先恢复参数并增加连续复用回归，再继续做普通 mapped-UVA 性能
+优化。2D/3D 当前按 row/slice 生成独立 AEAD，小记录 slowdown 可达 454--586x，也应做连续
+layout coalescing。
+
+## 10. 冻结事项
 
 CUDA 13 原生停滞问题暂时冻结。当前结论是 Hook 自身 nvcc host stub/fatbin 注册链与应用
 共用 `libcudart.so.13` 注册状态发生冲突。noreg 使用嵌入 cubin + Driver API 规避该链。
@@ -197,7 +218,7 @@ CUDA 13 原生停滞问题暂时冻结。当前结论是 Hook 自身 nvcc host s
 开发构建。`CUKEX_GRID_SIZE=1 CUKEX_BLOCK_SIZE=1` 是当前回归配置；不要把它与 production
 auto 配置的完整性覆盖和性能直接等同。
 
-## 10. 本文件维护规则
+## 11. 本文件维护规则
 
 任何代理完成以下任一事项后，必须在结束当前任务前更新本文件：
 
